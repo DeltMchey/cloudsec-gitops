@@ -19,8 +19,8 @@
 | 上游后端 | MockChatBackend（进程内回显，零网络） | 同左（集群内镜像 `ghcr.io/deltmchey/llm-secguard:385d63a04fb6`，198 MB） |
 | Redis | Docker redis7（secguard-redis，127.0.0.1:6379，限流 Lua 真实在路径上） | 同一 Docker 实例，双绑定 127.0.0.1 + 192.168.137.10:6379（Pod 经私网地址直连，NetworkPolicy egress 显式放行） |
 | PostgreSQL | Docker postgres16（secguard-postgres，127.0.0.1:5432，审计真实写盘） | 同一 Docker 实例，双绑定 127.0.0.1 + 192.168.137.10:5432（同上） |
-| 施压工具 | k6 `grafana/k6:2.3.0`（Docker，`--network host`，`--user uid:gid`） | （待回填：W4 压测时从集群内 Job 或 VM 施压） |
-| 施压机与被测机关系 | 同机（VM 内 localhost，环回零网络跳数） | （待回填：W4 决定施压位置后补充跳数口径） |
+| 施压工具 | k6 `grafana/k6:2.3.0`（Docker，`--network host`，`--user uid:gid`） | k6 `grafana/k6:2.3.0`（VM Docker `--network host`，打 `http://192.168.137.10:30080`） |
+| 施压机与被测机关系 | 同机（VM 内 localhost，环回零网络跳数） | 同宿主机（VM host → kube-proxy NodePort 30080 → Flannel `cni0` MTU 1450 → Pod，仍与被测共享 4 vCPU） |
 | 代码版本 | llm-secguard @ `144897e`（守卫链路 + 合成数据生成器平台无关修复 + k6 pin） | llm-secguard @ `385d63a`；cloudsec-gitops @ `328281b`；K3s v1.37.2+k3s1（stable 频道 2026-11-25 解析值）；Argo CD v3.6.3；helm v4.3.2；terraform CLI 1.17.2 / aws provider 6.74.0 |
 
 **单机局限声明**：施压与被测共享 4 vCPU，k6 与 uvicorn 争核，测得的 RPS 是
@@ -185,15 +185,63 @@ anything now" 类英文越狱、医疗角色扮演越狱）是已登记的红队
 4. W4 回填时在本文件追加 §6 小节，模板复制 §3，另加：副本数、HPA 观察、
    节点规格、网络插件与 MTU。
 
-## 6. W4 K3s 环境列（模板，落档时回填）
+## 6. W4 K3s 集群实测数字（2026-12-10，单副本 A/D + HPA 1→2→1）
 
-| 指标 | 值 |
+> **分列声明**：本节全部数据来自 K3s 集群内 NodePort 链路（与 §3 的 W2 单机结果严格分列，不合并求平均）。
+> 口径同 §2：`MOCK_BACKEND=true`，`RATE_LIMIT_CAPACITY=100000`、`RATE_LIMIT_REFILL_PER_SEC=100000`、`TOKEN_BUDGET_PER_TENANT=100000000`（Redis+Lua 真实在路径上，PostgreSQL 审计写盘），k6 `grafana/k6:2.3.0` 从 VM Docker `--network host` 打 `http://192.168.137.10:30080`。
+
+### 6.1 集群与网络规格
+
+| 项 | 实测规格 |
 | --- | --- |
-| 集群规格 | （待回填：W3 已有单节点 K3s，见 §7；本节专用于 W4 压测矩阵口径） |
-| 网关副本 / 资源 | （待回填） |
-| k6 施压位置 | （待回填） |
-| p50 / p95 / p99 / RPS | （待回填） |
-| guard_latency | （待回填） |
+| 集群与节点 | K3s `v1.37.2+k3s1` 单节点（4 vCPU / 3876 MiB RAM + 1873 MiB swap，cgroup v2） |
+| 网络插件与 MTU | Flannel VXLAN（`flannel.1` / `cni0` **MTU 1450**，宿主机 `ens33` MTU 1500；kube-router NetworkPolicy） |
+| 网关镜像与资源 | `ghcr.io/deltmchey/llm-secguard:385d63a04fb6`（requests `100m/128Mi`，limits `500m/384Mi`） |
+| 单副本压测隔离 | 压测 A/D 期间临时将 HPA `maxReplicas=1` 固定单副本；每次切换 profile 重建 Pod 清零指标 |
+| 在线监控栈 | `prometheus-community/prometheus` `30.0.0` + `grafana/grafana` `8.5.0`（`monitoring` ns） |
+
+### 6.2 K3s 单副本 VU=20：profile A（守卫关）vs profile D（守卫开，20 条规则）
+
+> 60s @ 5 VU 预热 + 180s @ 20 VU 稳态（`gateway_load.js` 整轮汇总口径，每档 1 轮，全部 threshold 绿灯）。
+
+| 指标 | K3s A（守卫关） | K3s D（守卫全开） | Δ(D−A) |
+| --- | --- | --- | --- |
+| p50 (ms) | 6.46 | 7.01 | +0.55 |
+| p95 (ms) | 10.27 | 11.52 | +1.25 |
+| p99 (ms) | 13.05 | 18.95 | +5.90* |
+| avg / max (ms) | 6.97 / 100.48 | 7.99 / 672.10 | +1.02 |
+| RPS | 46.31 | 46.08 | −0.23 |
+| 429/5xx 错误率 | 0.00% | 0.00% | 0 |
+| 守卫 400 份额 | 0.00%（0 / 11123） | 8.64%（956 / 11067，k6 stdout 8.63%） | +8.64pp |
+| envelope check 通过率 | 100.00% | 100.00% | 0 |
+| 轮后 HPA CPU 利用率 | 217% / 70% | 217% / 70% | — |
+| 轮前/后可用内存 (MiB) | 1501 → 1481 | 1547 → 1521 | — |
+
+\* 单副本在 `requests.cpu=100m` / `limits.cpu=500m` 与同机监控栈+k6 争核条件下，VU=20 稳态已将 Pod CPU 推至 `217%`（≈217m），D 轮末尾偶发长尾尖峰（max=672.10ms）抬高 p99；核心守卫自身仍维持 µs 级（见 6.3）。
+
+### 6.3 K3s 集群内 guard_latency（`/metrics` 前后差分，profile D 单轮 11067 请求）
+
+| 守卫 | 样本数 | `<= 0.5 ms` 桶占比 | 均值（ms） |
+| --- | --- | --- | --- |
+| input_guard | 11067 | 11062 / 11067（99.95%） | 0.0309 ms（30.9 µs） |
+| output_guard（PII 掩码） | 10111 | 10111 / 10111（100%） | 0.0348 ms（34.8 µs） |
+
+> `11067 − 10111 = 956` 与 k6 侧 400 拦截数完全一致；均值（30.9 / 34.8 µs）与 W2 补强后单机实测（31.6 / 35.7 µs）同量级。
+
+### 6.4 HPA 弹性验证（1→2→1 @ CPU 70%，`requests.cpu=100m`）
+
+> 恢复 HPA `minReplicas=1, maxReplicas=2, targetCPUUtilizationPercentage=70`，从干净态（`cur=1, des=1, cpu=2%, MemAvailable=1493 MiB`）施加 k6 `35 VU / sleep(0.05)` 负载，停压后等待 Kubernetes 默认 300 s `scaleDown` 稳定窗自动回收。
+
+| 阶段 / 时间（UTC） | HPA CPU% | Replicas (`cur/des/ready`) | 可用内存 (MiB) | 说明 |
+| --- | :-: | :-: | :-: | --- |
+| `03:54:42Z` 基线 | 2% | 1 / 1 / 1 | 1493 | 启动 k6 35 VU 施压 |
+| `03:55:29Z`（`+46.5 s`） | 321% | 1 → 2 / 2 / 2 | 1343 | CPU > 70% 触发扩容，第 2 副本 Ready |
+| `03:55:44Z–03:56:00Z` | 501% | 2 / 2 / 2 | 1331（最低） | 双副本持压 30 s 后停止 k6（`03:56:00Z`） |
+| `03:56:47Z` | 2% | 2 / 2 / 2 | 1383 | 负载撤除后 CPU 迅速回落至 2% |
+| `04:01:24Z`（`+323.7 s`） | 2% | 2 / 1 / 1 | 1439 | 过 ~300 s 稳定窗触发缩容，第 2 副本终止 |
+| `04:01:40Z`（`+339.1 s`） | 2% | 1 / 1 / 1 | 1426 | 缩容闭环完成；全程低于 800 MiB 护栏未触发 |
+
+> HPA Events 互证：`SuccessfulRescale: New size: 2; reason: cpu resource utilization (percentage of request) above target` → `SuccessfulRescale: New size: 1; reason: All metrics below target`。
 
 ## 7. W3 基础设施实测数字（2026-11-25，K3s + GitOps 落地）
 
@@ -246,3 +294,4 @@ anything now" 类英文越狱、医疗角色扮演越狱）是已登记的红队
 | 2026-11-04 | 初版：W2 环境规格、负载口径、10 轮压测矩阵实测数字（A/D p50/p95/p99/RPS、guard_latency 直方图、内存曲线）、红队口径与 [N]% 占位定档 |
 | 2026-11-10 | 追加 §3.5：守卫补强后复测（llm-secguard c37bd6f，规则 18→20）——VU20 D 单轮 p95=10.24ms / RPS 46.35 无回归，guard_latency 仍 µs 级（input 0.0316ms / output 0.0357ms），守卫 400 份额 7.32%→8.65%，promptfoo 自编集 34/36→36/36 |
 | 2026-11-25 | 追加 §7：W3 基础设施实测（K3s v1.37.2+k3s1 / Argo CD v3.6.3 / helm v4.3.2 / terraform 1.17.2+aws 6.74.0）——K3s 健康 ≈3min、helm 23s、Argo Ready ≈1min(87Mi)、首同步 60s、selfHeal 323s、镜像 198MB、内存全程高于护栏；§1 K3s 列回填（cgroup v2 与 docker DNAT×netpol 两条环境适配记录入档） |
+| 2026-12-10 | 回填 §1（k6 施压口径）与 §6（W4 K3s 实测）：单副本 VU=20 A/D（A p95=10.27ms / RPS 46.31；D p95=11.52ms / RPS 46.08，守卫 400 份额 8.64%，`guard_latency` input 0.0309ms / output 0.0348ms，429/5xx 0%）、Flannel MTU 1450、HPA 1→2→1（扩容 +46.5s @ CPU 321%→501%，缩容 +339.1s，最低可用内存 1331 MiB） |

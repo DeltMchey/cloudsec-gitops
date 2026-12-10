@@ -1,71 +1,67 @@
 # W4 混沌演练与故障复盘报告（Postmortem / RCA）
 
-> **状态**：模板已就绪（W4 VM 实测演练后回填 `[X]` 占位符；严禁预填未实测数字）。
-> **演练纪律**：演练前必须打 VM 快照（`w4-pre-chaos`），Timebox ≤ 2 小时；真实观测数字需与 Prometheus / Grafana / `kubectl` 截图时间线互证。
+> **状态**：已完成实机演练与证据回填（2026-12-10，VM `secguard-dev`，全程零真实 DeepSeek API 调用）。
+> **演练纪律**：演练前已拍 VM 快照 `w4-monitoring-ready`；演练期临时摘除 Argo CD `syncPolicy.automated`，结束后已恢复 `Synced` + `Healthy` 并回收全部临时规则；时间线与 Prometheus TSDB / `/healthz` / `kubectl` 实测互证。
 
 ## 1. 环境与演练基线（Execution Metadata）
 
-| 字段 | 值（演练时回填） |
+| 字段 | 实测值 |
 | :--- | :--- |
-| 演练日期 / Timebox | `[YYYY-MM-DD]` / `[X] min`（上限 120 min） |
-| 前置 VM 快照 | `[w4-pre-chaos]` |
-| 集群与节点规格 | K3s `v1.37.2+k3s1`（4 vCPU / 3875 MiB RAM + 1873 MiB swap，cgroup v2） |
-| 网关版本与副本 | `ghcr.io/deltmchey/llm-secguard:[385d63a04fb6]`（副本数 `[X]`） |
-| 监控栈版本 | `prometheus-community/prometheus` `[30.0.0]` + `grafana/grafana` `[8.5.0]` |
-| 演练前可用内存 (`free -m`) | `[X] MiB`（护栏 ≥ 800 MiB） |
-
----
+| 演练日期 / Timebox | `2026-12-10` / `~42 min`（上限 120 min；场景 A/B + K3s 压测/HPA 全批次） |
+| 前置 VM 快照 | `w4-monitoring-ready` |
+| 集群与节点规格 | K3s `v1.37.2+k3s1`（4 vCPU / 3876 MiB RAM + 1873 MiB swap，cgroup v2，Flannel MTU 1450） |
+| 网关版本与副本 | `ghcr.io/deltmchey/llm-secguard:385d63a04fb6`（单副本；演练期临时切演练配置） |
+| 监控栈版本 | `prometheus-community/prometheus` `30.0.0`（2d 保留）+ `grafana/grafana` `8.5.0` |
+| 可用内存 (`free -m`) | 场景 A 前 `1479 MiB` / 场景 B 前 `1496 MiB` / 批次最低 `1331 MiB`（护栏 ≥ 800 MiB） |
 
 ## 2. 场景 A：Redis 依赖中断与限流 Fail-Open / 自愈
 
-- **演练目标**：验证 Redis 不可用时网关按设计 fail-open 放行、`llm_gateway_redis_errors_total` 计数可见并触发 `LlmGatewayRedisErrorsDetected` 告警、以及恢复后限流/预算门重新生效。
-- **注入方式**：`kubectl delete pod`（如集群内演练容器化 Redis Pod）或受控停止/重启 `secguard-redis` 容器（注：当前 K3s 数据服务位于 VM Docker `192.168.137.10:6379`，演练时明确记录实际执行方式）。
+- **目标**：验证 Redis 不可用时网关 fail-open 放行、`llm_gateway_redis_errors_total` 递增触发 `LlmGatewayRedisErrorsDetected`，以及 Pod 自愈后限流恢复。
+- **注入方式**：在 `llm-secguard` namespace 部署临时 `chaos-redis`（`redis:7-alpine` 1 副本 + ClusterIP Service，临时放行 egress TCP 6379，`MOCK_BACKEND=true`，`REDIS_URL` 指向 `chaos-redis`），执行 `kubectl -n llm-secguard delete pod chaos-redis-7b874898f7-5dj6c --wait=false`。
 
 ### 2.1 时间线（UTC）
 
 | 时间 | 事件 / 观测证据 |
 | :--- | :--- |
-| `[HH:MM:SS]` | 注入故障（基线连续探测流量 `[X] req/s` 启动） |
-| `[HH:MM:SS]` | 网关触发 fail-open：`llm_gateway_redis_errors_total` 增速 `[X] /s`，请求保持 HTTP `200`（无 `x-ratelimit-remaining` 降级特征） |
-| `[HH:MM:SS]` | Prometheus 规则触发 `LlmGatewayRedisErrorsDetected`（`for: 1m`） |
-| `[HH:MM:SS]` | 触发恢复 / K8s 重调度完成，Redis `PING=PONG` |
-| `[HH:MM:SS]` | 错误计数停止增长，告警恢复，限流头 `x-ratelimit-remaining` 恢复正常 |
+| `03:23:17.144Z` | 启动连续探测流（基线 4 req/s；全 HTTP `200` 且带 `x-ratelimit-remaining`；`redis_errors_total=0`） |
+| `03:23:22.148Z` (`t0`) | 执行 `kubectl delete pod chaos-redis-...-5dj6c --wait=false`，切 10 req/s 捕获窗口 |
+| `03:23:22.390Z–03:23:22.625Z` | 网关 fail-open：3 个探测缺失 `x-ratelimit-remaining` 仍返回 `200`；`redis_errors_total` 增至 `6`（`rate_5m=0.0201–0.0216 /s` > `0.01/s`） |
+| `03:23:24.768Z` (`t2`) | 探测响应重新带回 `x-ratelimit-remaining`（`t0+2.62 s`）；`03:23:25.667Z` (`t1`) 轮询确认新 Pod `chaos-redis-...-vhcgc` `Ready=True`（`t0+3.52 s`） |
+| `03:24:00.887Z` | Prometheus `LlmGatewayRedisErrorsDetected` 进入 `pending`（TSDB 样本自 `03:23:45Z`）；`03:24:41.014Z` 进入 `firing`（`for: 1m`） |
+| `03:28:26.420Z` | `rate([5m])` 归零后告警恢复 `inactive`；随后删除 `chaos-redis` 并回收临时 egress |
 
 ### 2.2 影响与根因机制
 
-- **影响面**：故障窗口 `[X] s` 内共有 `[X]` 个请求跳过令牌桶与 Token 预算门禁（fail-open），核心推理代理可用性维持 `[N]%`（无 5xx 级联雪崩）。
-- **根因/机制验证**：`RateLimitMiddleware._run_or_fail_open` 捕获 `(RedisError, OSError)` 后递增 `llm_gateway_redis_errors_total` 并放行，确认可用性优先于硬限流的既定权衡在集群环境中按设计生效；已知风险为故障窗口内存在租户超额消耗（unsettled budget）缺口。
-- **MTTR（场景 A）**：`[X] s`（从注入到限流门恢复并告警消除）。
-
----
+- **影响面**：故障窗口 ~`2.6 s` 内共 `3` 个请求跳过限流与预算门禁（`redis_errors_total` `0→6`），全程 `142/142` 探测保持 HTTP `200`（可用性 `100%`，0 5xx）。
+- **根因/机制验证**：`RateLimitMiddleware._run_or_fail_open` 捕获 `(RedisError, OSError)` 递增计数并放行，确认可用性优先权衡生效；已知缺口为故障期存在租户未结算预算消耗。
+- **MTTR（场景 A）**：数据面限流自愈 **`2.62 s`**（`t0→t2`；Pod Ready 轮询 `3.52 s`）；告警消警历时 `304 s`（受 `rate([5m])` 窗口滚出决定）。
 
 ## 3. 场景 B：模拟上游超时注入与 Fallback / 软熔断
 
-- **演练目标**：验证主上游超时或连续 5xx 时，网关自动切换备上游（Fallback）、触发进程内软熔断（`closed` → `open` → `half_open` → `closed`）、以及 Grafana / Prometheus 告警可观测性。
-- **注入方式**：启动 `scripts/chaos-mock-upstream.py`（临时开启 `networkPolicy.extraEgress` 放行），配置 `--delay-seconds [X]`（> `LLM_REQUEST_TIMEOUT_SECONDS`）或 `--status-sequence [500,500,500,500,500,200]`，令网关主候选失败并观察向备候选切换。
+- **目标**：验证主上游超时时自动切换 `backup`、触发软熔断（`closed → open → half_open → closed`）与 Prometheus 告警。
+- **注入方式**：VM 端口 `18081`（`primary`）与 `18082`（`backup`）运行 `scripts/chaos-mock-upstream.py`（临时放行 egress TCP 18081/18082）；网关设 `MOCK_BACKEND=false`（路径无 DeepSeek URL/Key）、`LLM_REQUEST_TIMEOUT_SECONDS=2`、`BREAKER_FAILURE_THRESHOLD=3`、`BREAKER_COOLDOWN_SECONDS=15`；向 `primary` 注入 `--delay-seconds 3.0`。
 
 ### 3.1 时间线（UTC）
 
 | 时间 | 事件 / 观测证据 |
 | :--- | :--- |
-| `[HH:MM:SS]` | 启用故障注入 mock 上游，连续发送探测请求 |
-| `[HH:MM:SS]` | 主候选超时/5xx：`llm_gateway_fallback_total{from_candidate="primary",reason="[X]"}` 递增，响应头 `x-secguard-upstream` 切换为 `backup` |
-| `[HH:MM:SS]` | 连续失败达到阈值（默认 `5`），`/healthz` 与 `llm_gateway_breaker_state{candidate="primary"}` 变为 `2`（`open`） |
-| `[HH:MM:SS]` | Prometheus 触发 `LlmGatewayUpstreamErrorOrFallbackHigh` / `LlmGatewayHighP99Latency`（记录实际命中告警与 SLO 预算消耗 `[N]%`） |
-| `[HH:MM:SS]` | 撤除故障注入并等待冷却期（默认 `30 s`），`half_open` 单探测成功，熔断状态回到 `0`（`closed`） |
+| `03:29:51.919Z` | 基线 `3/3` HTTP `200`、`x-secguard-upstream: primary`（`7.39–9.99 ms`，`breaker_state=0`） |
+| `03:29:52.847Z` (`t0`) | 重启 `primary` 注入 `3.0 s` 延迟（> `2.0 s`）；首请求（`03:29:53.262Z`）2.01 s 超时后切换 `backup` 返回 `200` |
+| `03:29:57.290Z` | 第 3 次 `transport_error` 达阈值，`/healthz`（`03:29:59.303Z`）确认 `primary` 进入 `open`（`breaker_state=2`），后续请求短路直接走 `backup` |
+| `03:30:16.556Z` | `LlmGatewayUpstreamErrorOrFallbackHigh` 与 `LlmGatewayHighP99Latency` 进入 `pending`（P99 峰值 `2.45 s`）；分别于 `03:32:16.698Z` / `03:33:13.523Z` 进入 `firing` |
+| `03:33:18.020Z` (`t_clear`) | 撤除延迟（`primary` 恢复 `delay=0.0 s`）；`03:33:23.462Z`（+`5.44 s`，当轮冷却期满）转 `half_open`（`state=1`）；`03:33:23.473Z` 单探测直连 `primary`（`9.54 ms`，`200`）恢复 `closed`（`state=0`） |
+| `03:38:14.044Z` | 两告警全部恢复 `inactive`；随后停止 mock 上游、回收 egress 并恢复 Argo CD 自动同步 |
 
 ### 3.2 影响与根因机制
 
-- **影响面**：主候选故障期间共触发 `[X]` 次 Fallback、全失败 `502` 响应 `[X]` 次（如有）、网关 P99 延迟峰值 `[X] s`。
-- **根因/机制验证**：`ModelRouter.route_chat` 按序尝试候选并在 `TransportError`/5xx/429 时递增 `fallback_total`；`CircuitBreaker` 达到阈值后短路主候选避免持续超时拖垮网关线程，冷却期后经单探测自愈。已知局限：当前软熔断为进程内状态，HPA 扩容多副本时各副本独立计数。
-- **MTTR（场景 B）**：`[X] s`（从注入恢复或 Fallback 稳态接管到主候选 `breaker_state=0`）。
-
----
+- **影响面**：共 `438` 次探测 `100%` HTTP `200`（`0` 次 `502`）；`434` 次切换 `backup`（`fallback_total`：`transport_error=14` 含冷却探测、`circuit_open=420`）；P99 峰值 `2.45 s`；`30d` SLO 5xx 错误预算剩余 `100%`（`slo_error_budget_burn_rate:5m=0`）。
+- **根因/机制验证**：`ModelRouter.route_chat` 超时即 Fallback 并驱动 `CircuitBreaker` 短路故障上游，冷却期后单探测自愈；已知局限为进程内熔断器在 HPA 多副本下各副本独立计数。
+- **MTTR（场景 B）**：业务面 Fallback 接管 **`2.01 s`**；撤除故障至 `primary` 熔断闭环自愈 **`5.45 s`**（`t_clear→t_closed`）。
 
 ## 4. 改进行动项（Action Items）
 
-| # | 行动项 | 对应发现 | 优先级 | 计划归属 |
+| # | 行动项 | 对应发现 | 优先级 | 状态 / 归属 |
 | :-: | :--- | :--- | :---: | :--- |
-| 1 | 演练后立即回收 `networkPolicy.extraEgress` 并验证 egress 恢复收紧 | 避免混沌放行规则长期滞留 | P0 | W4 收尾 |
-| 2 | 评估是否补充 `redis_exporter` 或保持 `redis_errors_total` 单信号监控 | 当前 4GB 内存预算未挂 exporter | P2 | 视内存余量定 |
-| 3 | 多副本场景下持续关注单实例内存内熔断器的独立计数行为 | 进程内熔断器非跨副本共享 | P2 | 架构已知取舍 |
+| 1 | 演练后立即回收临时 egress 并恢复 Argo CD `automated`（`prune/selfHeal`） | 防止混沌放行规则滞留 | P0 | **已完成**（`Synced/Healthy`） |
+| 2 | 评估是否补充 `redis_exporter` 或保持 `redis_errors_total` 单信号监控 | 4GB 预算下 `redis_errors_total` 已精准触发告警 | P2 | 保持单信号（内存余量考量） |
+| 3 | 记录 HPA 5m `stabilizationWindow` 对快速连续压测的残余影响 | `profileD` 峰值后需待冷却再测 HPA 扩容 | P2 | 已入档 `metrics-methodology.md` §6 |
