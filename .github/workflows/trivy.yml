@@ -29,7 +29,7 @@ permissions:
 
 env:
   # Pinned Trivy CLI version shared across all shift-left gates.
-  TRIVY_VERSION: v0.61.1
+  TRIVY_VERSION: v0.77.0
 
 jobs:
   iac-scan:
@@ -44,7 +44,7 @@ jobs:
         with:
           version: v4.3.2
 
-      - uses: aquasecurity/setup-trivy@v0.2.3
+      - uses: aquasecurity/setup-trivy@v0.3.1
         with:
           version: ${{ env.TRIVY_VERSION }}
 
@@ -82,7 +82,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: aquasecurity/setup-trivy@v0.2.3
+      - uses: aquasecurity/setup-trivy@v0.3.1
         with:
           version: ${{ env.TRIVY_VERSION }}
 
@@ -127,7 +127,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: aquasecurity/setup-trivy@v0.2.3
+      - uses: aquasecurity/setup-trivy@v0.3.1
         with:
           version: ${{ env.TRIVY_VERSION }}
 
