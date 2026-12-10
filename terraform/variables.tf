@@ -79,6 +79,24 @@ variable "offline_plan" {
   default     = false
 }
 
+variable "map_public_ip_on_launch" {
+  description = "Auto-assign public IPs on subnet launch (false by default for Trivy AVD-AWS-0164)."
+  type        = bool
+  default     = false
+}
+
+variable "endpoint_public_access" {
+  description = "Expose EKS control-plane API publicly (false by default for Trivy AVD-AWS-0040)."
+  type        = bool
+  default     = false
+}
+
+variable "public_access_cidrs" {
+  description = "Allowed CIDRs when endpoint_public_access is true."
+  type        = list(string)
+  default     = []
+}
+
 variable "tags" {
   description = "Default resource tags."
   type        = map(string)

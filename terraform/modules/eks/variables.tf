@@ -33,3 +33,15 @@ variable "node_max_size" {
   description = "Maximum node count."
   type        = number
 }
+
+variable "endpoint_public_access" {
+  description = "Whether the EKS Kubernetes API server endpoint is publicly reachable. Disabled by default to satisfy Trivy AVD-AWS-0040."
+  type        = bool
+  default     = false
+}
+
+variable "public_access_cidrs" {
+  description = "Allowed CIDR blocks when endpoint_public_access is explicitly enabled (never 0.0.0.0/0)."
+  type        = list(string)
+  default     = []
+}

@@ -1,0 +1,21 @@
+# Unified Trivy shift-left CI gate configuration (single source of truth).
+# Consumed via `trivy <config|image> --config security-policy/trivy-ci-gate.yaml`.
+#
+# Policy summary:
+#   - Block CI on HIGH and CRITICAL findings (exit-code: 1).
+#   - Ignore unfixed OS/library CVEs during CI gating so upstream packages with
+#     no vendor fix do not cause unactionable permanent blocks; full dependency
+#     inventories are still exported in CycloneDX SBOM artifacts for tracking.
+#   - SBOM generation steps explicitly override `--format cyclonedx --exit-code 0`
+#     on the CLI after the blocking vulnerability gate passes.
+
+severity:
+  - HIGH
+  - CRITICAL
+
+exit-code: 1
+timeout: 10m
+format: table
+
+vulnerability:
+  ignore-unfixed: true

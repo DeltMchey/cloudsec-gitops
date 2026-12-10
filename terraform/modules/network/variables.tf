@@ -17,3 +17,9 @@ variable "public_subnet_cidrs" {
   description = "Exactly two public-subnet CIDRs."
   type        = list(string)
 }
+
+variable "map_public_ip_on_launch" {
+  description = "Whether instances launched in the subnet auto-receive public IPs. Disabled by default to satisfy Trivy AVD-AWS-0164."
+  type        = bool
+  default     = false
+}

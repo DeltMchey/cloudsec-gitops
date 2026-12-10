@@ -1,0 +1,176 @@
+# Shift-left DevSecOps security gate powered by Trivy.
+# Enforces three checks using the unified config in security-policy/trivy-ci-gate.yaml:
+#   1. IaC misconfiguration scanning (Terraform modules + rendered Helm K8s manifests)
+#   2. Negative PodSecurity gate (proves the Trivy IaC gate fails closed on a non-compliant Pod)
+#   3. Pinned release image CVE blocking + CycloneDX SBOM artifact generation
+name: trivy
+
+on:
+  pull_request:
+    paths:
+      - "terraform/**"
+      - "charts/llm-secguard/**"
+      - "security-policy/**"
+      - "argocd/**"
+      - ".github/workflows/trivy.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "terraform/**"
+      - "charts/llm-secguard/**"
+      - "security-policy/**"
+      - "argocd/**"
+      - ".github/workflows/trivy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Pinned Trivy CLI version shared across all shift-left gates.
+  TRIVY_VERSION: v0.61.1
+
+jobs:
+  iac-scan:
+    name: IaC scan (Terraform & rendered Helm K8s)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/setup-helm@v4
+        # Same CLI version as helm.yml and the W3 VM install.
+        with:
+          version: v4.3.2
+
+      - uses: aquasecurity/setup-trivy@v0.2.3
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+
+      - name: Render llm-secguard Helm chart
+        run: |
+          helm template llm-secguard charts/llm-secguard \
+            --namespace llm-secguard \
+            -f charts/llm-secguard/values.ci.yaml > rendered-k8s.yaml
+
+      - name: Scan Terraform modules (HIGH,CRITICAL blocking)
+        run: |
+          trivy config \
+            --config security-policy/trivy-ci-gate.yaml \
+            --misconfig-scanners terraform \
+            terraform/
+
+      - name: Scan rendered Kubernetes manifests (HIGH,CRITICAL blocking)
+        run: |
+          trivy config \
+            --config security-policy/trivy-ci-gate.yaml \
+            --misconfig-scanners kubernetes \
+            rendered-k8s.yaml
+
+      - name: Scan declarative PSA Namespace manifest
+        run: |
+          trivy config \
+            --config security-policy/trivy-ci-gate.yaml \
+            --misconfig-scanners kubernetes \
+            security-policy/namespace-psa-restricted.yaml
+
+  psa-negative-gate:
+    name: Negative gate (non-compliant Pod must fail closed)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aquasecurity/setup-trivy@v0.2.3
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+
+      - name: Assert Trivy blocks privileged root Pod manifest
+        run: |
+          cat <<'EOF' > noncompliant-pod.yaml
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: psa-negative-gate-probe
+            namespace: llm-secguard
+          spec:
+            containers:
+              - name: probe
+                image: busybox:1.36.1
+                command: ["sh", "-c", "sleep 60"]
+                securityContext:
+                  privileged: true
+                  runAsUser: 0
+                  allowPrivilegeEscalation: true
+                  readOnlyRootFilesystem: false
+          EOF
+
+          set +e
+          trivy config \
+            --config security-policy/trivy-ci-gate.yaml \
+            --misconfig-scanners kubernetes \
+            noncompliant-pod.yaml
+          rc=$?
+          set -e
+
+          if [ "$rc" -eq 0 ]; then
+            echo "ERROR: Trivy IaC gate unexpectedly returned exit code 0 for a privileged root Pod." >&2
+            exit 1
+          fi
+          echo "Verified: Trivy IaC gate failed closed with exit code ${rc}."
+
+  image-cve-and-sbom:
+    name: Release image CVE gate & CycloneDX SBOM
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aquasecurity/setup-trivy@v0.2.3
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+
+      - name: Resolve pinned release image reference
+        id: resolve
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import re
+          from pathlib import Path
+
+          def extract(path: str, key: str) -> str:
+              text = Path(path).read_text(encoding="utf-8")
+              m = re.search(rf"^\s*{key}:\s*\"?([^\s\"#]+)\"?\s*$", text, re.MULTILINE)
+              if not m:
+                  raise SystemExit(f"missing {key} in {path}")
+              return m.group(1)
+
+          repo = extract("charts/llm-secguard/values.yaml", "repository")
+          tag = extract("charts/llm-secguard/values.release.yaml", "tag")
+          if not re.fullmatch(r"[0-9a-f]{12}", tag):
+              raise SystemExit(f"release image tag must be a 12-char git SHA, got: {tag!r}")
+          print(f"image_ref={repo}:{tag}")
+          print(f"image_tag={tag}")
+          PY
+
+      - name: Scan pinned release image for HIGH/CRITICAL CVEs
+        run: |
+          trivy image \
+            --config security-policy/trivy-ci-gate.yaml \
+            "${{ steps.resolve.outputs.image_ref }}"
+
+      - name: Generate CycloneDX SBOM for pinned release image
+        run: |
+          trivy image \
+            --format cyclonedx \
+            --output "sbom-llm-secguard-${{ steps.resolve.outputs.image_tag }}.cdx.json" \
+            --exit-code 0 \
+            "${{ steps.resolve.outputs.image_ref }}"
+
+      - name: Upload CycloneDX SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-llm-secguard-${{ steps.resolve.outputs.image_tag }}
+          path: sbom-llm-secguard-${{ steps.resolve.outputs.image_tag }}.cdx.json
+          if-no-files-found: error
+          retention-days: 14

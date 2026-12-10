@@ -1,0 +1,15 @@
+# Declarative PodSecurity Admission (PSA) enforcement for the llm-secguard
+# workload namespace. Kept aligned with `argocd/llm-secguard-application.yaml`
+# (`spec.syncPolicy.managedNamespaceMetadata.labels`) so GitOps reconciliation
+# preserves the restricted profile without touching `argocd` or `monitoring`.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: llm-secguard
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
