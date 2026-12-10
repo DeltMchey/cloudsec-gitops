@@ -287,6 +287,37 @@ anything now" 类英文越狱、医疗角色扮演越狱）是已登记的红队
 | 镜像体积 | `ghcr.io/deltmchey/llm-secguard:385d63a04fb6` = 198 MB（多阶段构建，非 root） |
 | 冒烟证据 | Pod 内 Redis PING=PONG、PG 就绪；NodePort /healthz 200；/v1/chat/completions 200 且带 `x-ratelimit-remaining`（限流链路经 Pod→VM Redis 全通）；audit_logs 行数 +1 |
 
+## 8. W5 DevSecOps 左移门禁与安全实测（2026-12-10）
+
+> 口径：全部数字来自 GitHub Actions 真实 CI 运行记录与 VM `secguard-dev`（Docker CE 28.1.1 / K3s `v1.37.2+k3s1`）实测；临时单阶段对照镜像仅在 VM `/tmp` 构建测量后即刻销毁，未入库。
+
+### 8.1 指标 7：多阶段镜像体积缩减与 Trivy High/Critical CVE 清零
+
+| 对比维度 | 基线 / 修复前 | 加固版 / 修复后 | 实测变化 |
+| --- | --- | --- | --- |
+| 镜像构建形态（commit `38b85ebbe788`） | 单阶段 `python:3.12-bookworm`（`COPY . .` + `pip install .`） | 多阶段 `python:3.12-slim-bookworm@sha256:44cf1793...`（非 root UID 10001 + Debian 安全补丁） | — |
+| 镜像体积（`docker image inspect .Size`） | `1,122,050,482 bytes`（`1122.05 MB` / `1070.07 MiB`） | `225,392,039 bytes`（`225.39 MB` / `214.95 MiB`） | **缩减 `79.91%`**（−`896.66 MB`） |
+| Trivy 镜像 CVE 门禁（`v0.77.0`, `HIGH,CRITICAL`, `--ignore-unfixed`） | `ghcr.io/deltmchey/llm-secguard:385d63a04fb6`（Debian 12.15）：**16 项**（HIGH `16`, CRITICAL `0`；Python 依赖 `0`），CI 实测阻断（`trivy` run `48595460226` / `image` run `48595558973`） | `ghcr.io/deltmchey/llm-secguard:38b85ebbe788`：**0 项**（HIGH `0`, CRITICAL `0`），CI 全绿并上传 CycloneDX SBOM（`image` run `48596175036` / `trivy` run `48596557707`） | **清零 `16` 项** |
+
+### 8.2 CI 左移门禁全链路实测（`Trivy v0.77.0` + `Helm v4.3.2` + `Terraform 1.17.2`）
+
+| 门禁项 | 载体 / Run ID | 实测结论 |
+| --- | --- | --- |
+| Terraform 离线计划与加固 | `cloudsec-gitops` `terraform` (`48595089741`) | `fmt -check` / `validate` / `offline_plan=true` 全绿；预检消除 4 项 Trivy IaC 告警（`AVD-AWS-0039` KMS Secrets 加密、`AVD-AWS-0040/0041` 默认私网端点、`AVD-AWS-0038` 全 5 类控制面日志、`AVD-AWS-0164` 默认禁用子网自动公网 IP） |
+| IaC 配置错误扫描（Terraform + Helm 渲染） | `cloudsec-gitops` `trivy` / `iac-scan` (`48596557707`) | `terraform/`、`rendered-k8s.yaml` 与 `namespace-psa-restricted.yaml` 均为 0 `HIGH/CRITICAL` |
+| 负向防失效门禁（违规 Pod） | `cloudsec-gitops` `trivy` / `psa-negative-gate` (`48596557707`) | 内置 `privileged: true` + `runAsUser: 0` Pod 断言 `trivy config` 非零退出码通过 |
+| 镜像左移阻断 + CycloneDX SBOM | `llm-secguard` `image` (`48596175036`) & `cloudsec-gitops` `trivy` (`48596557707`) | 先 `load: true` 本地扫描再推 `ghcr.io`；生成并上传 `sbom-llm-secguard-38b85ebbe788.cdx.json` artifact |
+
+### 8.3 K3s PodSecurity Admission（`restricted`）正反实测
+
+| 验证项 | 操作与命令 | 实测结果 |
+| --- | --- | --- |
+| Namespace 标签与 Argo CD 持久托管 | 应用 `security-policy/namespace-psa-restricted.yaml` 与 `argocd/llm-secguard-application.yaml`（`managedNamespaceMetadata.labels`） | `llm-secguard` 具备 `enforce=restricted`、`audit=restricted`、`warn=restricted`；`argocd` 与 `monitoring` 标签均未受影响 |
+| 正例（业务工作负载） | `kubectl -n llm-secguard rollout restart deploy/llm-secguard` | `rollout status` 成功，Pod `1/1 Running`，0 PSA 违规 |
+| 反例 A（`privileged: true`，`--dry-run=server`） | 提交特权 Pod 清单 | API Server 硬拒绝（`Forbidden: violates PodSecurity "restricted:latest"`, exit code 1） |
+| 反例 B（`runAsUser: 0`，`--dry-run=server`） | 提交 root UID Pod 清单 | API Server 硬拒绝（`Forbidden: violates PodSecurity "restricted:latest": runAsNonRoot != true, runAsUser=0`, exit code 1） |
+| 反例 C（实际 `kubectl create`） | 提交 `privileged: true` + `runAsUser: 0` Pod | API Server 硬拒绝（`Forbidden`, exit code 1），集群零违规 Pod 创建 |
+
 ## 附：变更记录
 
 | 日期 | 内容 |
@@ -295,3 +326,4 @@ anything now" 类英文越狱、医疗角色扮演越狱）是已登记的红队
 | 2026-11-10 | 追加 §3.5：守卫补强后复测（llm-secguard c37bd6f，规则 18→20）——VU20 D 单轮 p95=10.24ms / RPS 46.35 无回归，guard_latency 仍 µs 级（input 0.0316ms / output 0.0357ms），守卫 400 份额 7.32%→8.65%，promptfoo 自编集 34/36→36/36 |
 | 2026-11-25 | 追加 §7：W3 基础设施实测（K3s v1.37.2+k3s1 / Argo CD v3.6.3 / helm v4.3.2 / terraform 1.17.2+aws 6.74.0）——K3s 健康 ≈3min、helm 23s、Argo Ready ≈1min(87Mi)、首同步 60s、selfHeal 323s、镜像 198MB、内存全程高于护栏；§1 K3s 列回填（cgroup v2 与 docker DNAT×netpol 两条环境适配记录入档） |
 | 2026-12-10 | 回填 §1（k6 施压口径）与 §6（W4 K3s 实测）：单副本 VU=20 A/D（A p95=10.27ms / RPS 46.31；D p95=11.52ms / RPS 46.08，守卫 400 份额 8.64%，`guard_latency` input 0.0309ms / output 0.0348ms，429/5xx 0%）、Flannel MTU 1450、HPA 1→2→1（扩容 +46.5s @ CPU 321%→501%，缩容 +339.1s，最低可用内存 1331 MiB） |
+| 2026-12-10 | 追加 §8（W5 DevSecOps 左移门禁与安全实测）：多阶段镜像体积缩减 `79.91%`（`1122.05 MB → 225.39 MB`）、Trivy `HIGH/CRITICAL` 清零 `16` 项（`16 → 0`，`385d63a04fb6 → 38b85ebbe788`）、CycloneDX SBOM 生成、Terraform/Helm IaC 与负向门禁 CI 全绿、K3s PSA `restricted` 正反验证闭环 |
