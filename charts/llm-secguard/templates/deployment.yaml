@@ -15,6 +15,12 @@ spec:
       {{- include "llm-secguard.selectorLabels" . | nindent 6 }}
   template:
     metadata:
+      {{- if .Values.monitoring.scrapeAnnotations }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: {{ .Values.monitoring.path | quote }}
+        prometheus.io/port: {{ .Values.monitoring.port | quote }}
+      {{- end }}
       labels:
         {{- include "llm-secguard.selectorLabels" . | nindent 8 }}
     spec:

@@ -16,6 +16,11 @@ spec:
   ingress:
     - from:
         {{- toYaml .Values.networkPolicy.ingressFrom | nindent 8 }}
+        {{- if .Values.networkPolicy.allowMonitoringNamespace }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.monitoringNamespace | quote }}
+        {{- end }}
       ports:
         - protocol: TCP
           port: 8000
@@ -50,4 +55,7 @@ spec:
           port: 6379
         - protocol: TCP
           port: 5432
+    {{- with .Values.networkPolicy.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 {{- end }}

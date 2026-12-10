@@ -1,0 +1,76 @@
+# 4GB VM slim Prometheus values for W4 (ADR-004).
+# Target memory budget across monitoring namespace (with Grafana):
+#   Total requests: ~336Mi (server 192Mi + configmapReload 16Mi + kube-state-metrics 32Mi + Grafana 96Mi)
+#   Total limits:   ~672Mi (<= 700Mi, staying well above the 800Mi VM MemAvailable guardrail)
+#
+# Tunable alert & SLO thresholds (mirrored in observability/rules/llm-secguard-rules.yaml;
+# these are baseline alert triggers, not acceptance SLA/benchmark numbers):
+#   slo_availability_target_30d: 0.999 (error budget = 0.001)
+#   upstream_5xx_error_ratio_5m: 0.05
+#   fallback_rate_5m_per_sec:    0.1
+#   breaker_open_state:          2
+#   gateway_p99_latency_seconds: 2.0
+#   redis_fail_open_rate_5m:     0.01
+
+alertmanager:
+  enabled: false
+
+prometheus-pushgateway:
+  enabled: false
+
+prometheus-node-exporter:
+  enabled: false
+
+kube-state-metrics:
+  enabled: true
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 100m
+      memory: 64Mi
+
+configmapReload:
+  prometheus:
+    enabled: true
+    resources:
+      requests:
+        cpu: 10m
+        memory: 16Mi
+      limits:
+        cpu: 50m
+        memory: 32Mi
+
+server:
+  global:
+    scrape_interval: 15s
+    evaluation_interval: 15s
+  # Known 4GB VM trade-off (ADR-004): retention is capped at 2d and
+  # persistentVolume.enabled=false clears TSDB on Pod restart. The 30d SLO
+  # recording rules in llm-secguard-rules.yaml remain valid PromQL and evaluate
+  # over the available in-retention history (up to 2d).
+  retention: "2d"
+  extraFlags:
+    - web.enable-lifecycle
+  persistentVolume:
+    # W4 drills use ephemeral on-disk emptyDir to avoid PVC scheduling overhead
+    # on single-node K3s while keeping RAM untouched.
+    enabled: false
+  service:
+    type: ClusterIP
+    servicePort: 80
+  resources:
+    requests:
+      cpu: 50m
+      memory: 192Mi
+    limits:
+      cpu: 300m
+      memory: 384Mi
+
+# Rule content is maintained in observability/rules/llm-secguard-rules.yaml as
+# the single source of truth; scripts/w4-monitoring-install.sh injects it into
+# serverFiles.alerting_rules.yml at install time.
+serverFiles:
+  alerting_rules.yml: {}
+  recording_rules.yml: {}

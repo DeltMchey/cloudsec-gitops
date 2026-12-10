@@ -1,0 +1,155 @@
+# Offline observability and chaos-mock verification gate (no cluster required).
+name: observability
+
+on:
+  pull_request:
+    paths:
+      - "observability/**"
+      - "scripts/chaos-mock-upstream.py"
+      - "scripts/test_chaos_mock_upstream.py"
+      - ".github/workflows/observability.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "observability/**"
+      - "scripts/chaos-mock-upstream.py"
+      - "scripts/test_chaos_mock_upstream.py"
+      - ".github/workflows/observability.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  prometheus-rules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned promtool (v3.2.1)
+        run: |
+          set -euo pipefail
+          PROM_VERSION="3.2.1"
+          curl -fsSL \
+            "https://github.com/prometheus/prometheus/releases/download/v${PROM_VERSION}/prometheus-${PROM_VERSION}.linux-amd64.tar.gz" \
+            -o /tmp/prometheus.tar.gz
+          tar -xzf /tmp/prometheus.tar.gz -C /tmp "prometheus-${PROM_VERSION}.linux-amd64/promtool"
+          install -m 0755 "/tmp/prometheus-${PROM_VERSION}.linux-amd64/promtool" /usr/local/bin/promtool
+          promtool --version
+
+      - name: Check Prometheus rule syntax
+        run: promtool check rules observability/rules/llm-secguard-rules.yaml
+
+      - name: Run Prometheus rule unit tests
+        run: promtool test rules observability/rules/llm-secguard-rules-test.yaml
+
+  dashboards-and-values:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyYAML
+        run: pip install --no-cache-dir PyYAML==6.0.2
+
+      - name: Validate Helm values YAML, Grafana dashboard JSON, and metric names
+        run: |
+          python - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+          import yaml
+
+          for values_path in (
+              Path("observability/prometheus-values.yaml"),
+              Path("observability/grafana-values.yaml"),
+          ):
+              data = yaml.safe_load(values_path.read_text(encoding="utf-8"))
+              assert isinstance(data, dict) and data, f"invalid YAML mapping: {values_path}"
+
+          rules_path = Path("observability/rules/llm-secguard-rules.yaml")
+          rules_bytes = rules_path.read_bytes()
+          assert b"\r" not in rules_bytes, f"CR found in {rules_path}"
+          rules_text = rules_bytes.decode("utf-8")
+          assert not re.search(r"(?m)^---(?:\s|$)", rules_text), (
+              f"top-level '---' breaks w4-monitoring-install.sh serverFiles overlay in {rules_path}"
+          )
+          overlay_text = (
+              "serverFiles:\n"
+              "  alerting_rules.yml:\n"
+              + "\n".join(("    " + line if line else "") for line in rules_text.splitlines())
+              + "\n"
+          )
+          overlay_doc = yaml.safe_load(overlay_text)
+          assert isinstance(
+              overlay_doc.get("serverFiles", {}).get("alerting_rules.yml", {}).get("groups"), list
+          ), "generated rules overlay YAML missing serverFiles.alerting_rules.yml.groups"
+
+          rules_doc = yaml.safe_load(rules_text)
+          recorded_metrics = {
+              rule["record"]
+              for group in rules_doc.get("groups", [])
+              for rule in group.get("rules", [])
+              if "record" in rule
+          }
+          allowed_raw_metrics = {
+              "llm_gateway_request_latency_seconds_bucket",
+              "llm_gateway_request_latency_seconds_sum",
+              "llm_gateway_request_latency_seconds_count",
+              "llm_gateway_upstream_latency_seconds_bucket",
+              "llm_gateway_upstream_latency_seconds_sum",
+              "llm_gateway_upstream_latency_seconds_count",
+              "llm_gateway_fallback_total",
+              "llm_gateway_rate_limit_rejected_total",
+              "llm_gateway_cache_hits_total",
+              "llm_gateway_cache_requests_total",
+              "llm_gateway_audit_errors_total",
+              "llm_gateway_redis_errors_total",
+              "llm_gateway_guard_blocked_total",
+              "llm_gateway_guard_latency_seconds_bucket",
+              "llm_gateway_guard_latency_seconds_sum",
+              "llm_gateway_guard_latency_seconds_count",
+              "llm_gateway_pii_masked_total",
+              "llm_gateway_breaker_state",
+          }
+          allowed_llm_names = allowed_raw_metrics | recorded_metrics
+
+          dashboards = sorted(Path("observability/grafana-dashboards").glob("*.json"))
+          assert dashboards, "no dashboard JSON files found"
+          for dash_path in dashboards:
+              dash = json.loads(dash_path.read_text(encoding="utf-8"))
+              assert dash.get("title"), f"missing title in {dash_path}"
+              panels = dash.get("panels")
+              assert isinstance(panels, list) and panels, f"missing panels in {dash_path}"
+              expr_count = 0
+              for panel in panels:
+                  for target in panel.get("targets", []):
+                      expr = target.get("expr", "")
+                      assert expr, f"empty expr in {dash_path} panel {panel.get('id')}"
+                      expr_count += 1
+                      for metric in re.findall(r"llm_gateway[:_][a-zA-Z0-9_:]+", expr):
+                          assert metric in allowed_llm_names, (
+                              f"unknown llm_gateway metric/rule {metric!r} in {dash_path} panel {panel.get('id')}"
+                          )
+              assert expr_count > 0, f"no PromQL targets found in {dash_path}"
+              print(f"Validated {dash_path}: {len(panels)} panels, {expr_count} PromQL expressions")
+          PY
+
+  chaos-mock-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run chaos-mock-upstream unit tests
+        run: python -m unittest discover -s scripts -p "test_*.py" -v

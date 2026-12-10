@@ -52,15 +52,30 @@ pdb:
 
 networkPolicy:
   enabled: true
+  # Allow Prometheus in the monitoring namespace to scrape container port 8000.
+  allowMonitoringNamespace: true
+  monitoringNamespace: monitoring
   # Only these declared sources may reach container port 8000: same-namespace
-  # workloads and the private VMware NAT segment used by the NodePort demo.
-  # Extend this allowlist deliberately when W4 monitoring is introduced.
+  # workloads, the private VMware NAT segment used by the NodePort demo, and
+  # (when allowMonitoringNamespace is true) the monitoring namespace.
   ingressFrom:
     - namespaceSelector:
         matchLabels:
           kubernetes.io/metadata.name: llm-secguard
     - ipBlock:
         cidr: 192.168.137.0/24
+  # Additional egress rules (strictly empty by default). Temporarily set during
+  # W4 Chaos Scenario B to allow reaching the fault-injection mock upstream.
+  extraEgress: []
+
+monitoring:
+  # Annotate Pod templates for Prometheus kubernetes-pods SD scraping.
+  # Keep serviceScrapeAnnotations false unless kubernetes-pods is disabled to
+  # avoid duplicate scrapes.
+  scrapeAnnotations: true
+  serviceScrapeAnnotations: false
+  path: /metrics
+  port: "8000"
 
 resources:
   requests:

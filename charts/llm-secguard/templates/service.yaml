@@ -3,6 +3,12 @@ kind: Service
 metadata:
   name: {{ include "llm-secguard.fullname" . }}
   namespace: {{ .Release.Namespace }}
+  {{- if .Values.monitoring.serviceScrapeAnnotations }}
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/path: {{ .Values.monitoring.path | quote }}
+    prometheus.io/port: {{ .Values.monitoring.port | quote }}
+  {{- end }}
   labels:
     {{- include "llm-secguard.labels" . | nindent 4 }}
 spec:

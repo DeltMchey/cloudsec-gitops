@@ -1,0 +1,99 @@
+# Prometheus SLO recording rules and 3 core alerting rules for llm-secguard.
+# Metric names and labels match llm-secguard/app/metrics.py verbatim.
+#
+# Tunable baseline alert thresholds (aligned with observability/prometheus-values.yaml;
+# not acceptance SLA/benchmark numbers):
+#   - 30d availability SLO target: 99.9% (error budget = 0.001)
+#   - LlmGatewayUpstreamErrorOrFallbackHigh: 5xx ratio > 0.05 OR fallback > 0.1/s OR breaker >= 2 (for 2m)
+#   - LlmGatewayHighP99Latency: gateway P99 > 2.0s (for 3m)
+#   - LlmGatewayRedisErrorsDetected: fail-open Redis error rate > 0.01/s (for 1m)
+groups:
+  - name: llm-secguard-slo
+    rules:
+      # Exclude HTTP 400 (input guard blocks / unsupported stream) and 429 (rate-limit / budget rejections)
+      # so security blocks and throttling do not count as availability errors.
+      - record: llm_gateway:requests_valid:rate5m
+        expr: sum(rate(llm_gateway_request_latency_seconds_count{status!~"400|429"}[5m]))
+
+      - record: llm_gateway:requests_5xx:rate5m
+        expr: >
+          sum(rate(llm_gateway_request_latency_seconds_count{status=~"5.."}[5m]))
+          or (sum(rate(llm_gateway_request_latency_seconds_count{status!~"400|429"}[5m])) * 0)
+
+      - record: llm_gateway:sli_5xx_error_ratio:rate5m
+        expr: llm_gateway:requests_5xx:rate5m / (llm_gateway:requests_valid:rate5m > 0)
+
+      - record: llm_gateway:sli_5xx_error_ratio:rate1h
+        expr: >
+          (
+            sum(rate(llm_gateway_request_latency_seconds_count{status=~"5.."}[1h]))
+            or (sum(rate(llm_gateway_request_latency_seconds_count{status!~"400|429"}[1h])) * 0)
+          )
+          / (sum(rate(llm_gateway_request_latency_seconds_count{status!~"400|429"}[1h])) > 0)
+
+      - record: llm_gateway:sli_5xx_error_ratio:rate30d
+        expr: >
+          (
+            sum(rate(llm_gateway_request_latency_seconds_count{status=~"5.."}[30d]))
+            or (sum(rate(llm_gateway_request_latency_seconds_count{status!~"400|429"}[30d])) * 0)
+          )
+          / (sum(rate(llm_gateway_request_latency_seconds_count{status!~"400|429"}[30d])) > 0)
+
+      - record: llm_gateway:slo_availability:ratio30d
+        expr: 1 - llm_gateway:sli_5xx_error_ratio:rate30d
+
+      # 99.9% SLO => allowed 30d error budget is 0.001 (0.1%).
+      - record: llm_gateway:slo_error_budget_burn_rate:5m
+        expr: llm_gateway:sli_5xx_error_ratio:rate5m / 0.001
+
+      - record: llm_gateway:slo_error_budget_burn_rate:1h
+        expr: llm_gateway:sli_5xx_error_ratio:rate1h / 0.001
+
+      - record: llm_gateway:slo_error_budget_remaining:ratio30d
+        expr: 1 - (llm_gateway:sli_5xx_error_ratio:rate30d / 0.001)
+
+  - name: llm-secguard-alerts
+    rules:
+      # 1. Upstream LLM API error rate / Fallback / Soft Circuit Breaker open.
+      - alert: LlmGatewayUpstreamErrorOrFallbackHigh
+        expr: |
+          (llm_gateway:sli_5xx_error_ratio:rate5m > 0.05)
+          or
+          (sum(rate(llm_gateway_fallback_total[5m])) > 0.1)
+          or
+          (max(llm_gateway_breaker_state) >= 2)
+        for: 2m
+        labels:
+          severity: critical
+          component: upstream-router
+        annotations:
+          summary: "LLM gateway upstream degradation or circuit breaker open"
+          description: "Upstream 5xx error ratio > 5%, fallback rate > 0.1/s, or at least one candidate circuit breaker is open (state=2) for 2m."
+
+      # 2. Gateway end-to-end P99 latency.
+      - alert: LlmGatewayHighP99Latency
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum(rate(llm_gateway_request_latency_seconds_bucket[5m])) by (le)
+          ) > 2.0
+        for: 3m
+        labels:
+          severity: warning
+          component: gateway
+        annotations:
+          summary: "LLM gateway P99 request latency exceeds 2.0s"
+          description: "Gateway end-to-end P99 request latency exceeded 2.0s over a 5m window for 3m."
+
+      # 3. Redis connection error / saturation (fail-open rate-limiter error counter
+      #    serves as the direct signal when redis_exporter is not deployed).
+      - alert: LlmGatewayRedisErrorsDetected
+        expr: |
+          sum(rate(llm_gateway_redis_errors_total[5m])) > 0.01
+        for: 1m
+        labels:
+          severity: warning
+          component: rate-limiter-redis
+        annotations:
+          summary: "LLM gateway Redis fail-open errors detected"
+          description: "Rate-limiter Redis fail-open error rate exceeded 0.01/s for 1m; rate limiting and budget gates are failing open."

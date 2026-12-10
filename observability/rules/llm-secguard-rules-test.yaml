@@ -1,0 +1,295 @@
+rule_files:
+  - llm-secguard-rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # 1. Healthy traffic + 400/429 rejections: verify all 9 SLO recording rules exclude 400/429 and no alert fires.
+  - interval: 1m
+    input_series:
+      - series: 'llm_gateway_request_latency_seconds_count{route="/v1/chat/completions",status="200"}'
+        values: '0+5997x10'
+      - series: 'llm_gateway_request_latency_seconds_count{route="/v1/chat/completions",status="502"}'
+        values: '0+3x10'
+      - series: 'llm_gateway_request_latency_seconds_count{route="/v1/chat/completions",status="400"}'
+        values: '0+500x10'
+      - series: 'llm_gateway_request_latency_seconds_count{route="/v1/chat/completions",status="429"}'
+        values: '0+500x10'
+      - series: 'llm_gateway_fallback_total'
+        values: '0+0x10'
+      - series: 'llm_gateway_breaker_state{candidate="primary"}'
+        values: '0x10'
+      - series: 'llm_gateway_redis_errors_total'
+        values: '0+0x10'
+      - series: 'llm_gateway_request_latency_seconds_bucket{route="/v1/chat/completions",status="200",le="0.5"}'
+        values: '0+99x10'
+      - series: 'llm_gateway_request_latency_seconds_bucket{route="/v1/chat/completions",status="200",le="1"}'
+        values: '0+100x10'
+      - series: 'llm_gateway_request_latency_seconds_bucket{route="/v1/chat/completions",status="200",le="+Inf"}'
+        values: '0+100x10'
+    promql_expr_test:
+      - expr: llm_gateway:requests_valid:rate5m
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 100
+      - expr: llm_gateway:requests_5xx:rate5m
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 0.05
+      - expr: llm_gateway:sli_5xx_error_ratio:rate5m
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 0.0005
+      - expr: llm_gateway:sli_5xx_error_ratio:rate1h
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 0.0005
+      - expr: llm_gateway:sli_5xx_error_ratio:rate30d
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 0.0005
+      - expr: llm_gateway:slo_availability:ratio30d
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 0.9995
+      - expr: llm_gateway:slo_error_budget_burn_rate:5m
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 0.5
+      - expr: llm_gateway:slo_error_budget_burn_rate:1h
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 0.5
+      - expr: llm_gateway:slo_error_budget_remaining:ratio30d
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 0.5
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: LlmGatewayUpstreamErrorOrFallbackHigh
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: LlmGatewayHighP99Latency
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: LlmGatewayRedisErrorsDetected
+        exp_alerts: []
+
+  # 1b. Zero-5xx healthy baseline: no 5xx series present, verifying the `or (... * 0)` fallback.
+  - interval: 1m
+    input_series:
+      - series: 'llm_gateway_request_latency_seconds_count{route="/v1/chat/completions",status="200"}'
+        values: '0+6000x10'
+      - series: 'llm_gateway_request_latency_seconds_count{route="/v1/chat/completions",status="400"}'
+        values: '0+500x10'
+      - series: 'llm_gateway_request_latency_seconds_count{route="/v1/chat/completions",status="429"}'
+        values: '0+500x10'
+    promql_expr_test:
+      - expr: llm_gateway:requests_valid:rate5m
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 100
+      - expr: llm_gateway:requests_5xx:rate5m
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 0
+      - expr: llm_gateway:sli_5xx_error_ratio:rate5m
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 0
+      - expr: llm_gateway:sli_5xx_error_ratio:rate1h
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 0
+      - expr: llm_gateway:sli_5xx_error_ratio:rate30d
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 0
+      - expr: llm_gateway:slo_availability:ratio30d
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 1
+      - expr: llm_gateway:slo_error_budget_burn_rate:5m
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 0
+      - expr: llm_gateway:slo_error_budget_burn_rate:1h
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 0
+      - expr: llm_gateway:slo_error_budget_remaining:ratio30d
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 1
+
+  # 1c. Only 400/429 rejections (zero valid traffic): outputs must be empty (no NaN/+Inf).
+  - interval: 1m
+    input_series:
+      - series: 'llm_gateway_request_latency_seconds_count{route="/v1/chat/completions",status="400"}'
+        values: '0+500x10'
+      - series: 'llm_gateway_request_latency_seconds_count{route="/v1/chat/completions",status="429"}'
+        values: '0+500x10'
+    promql_expr_test:
+      - expr: llm_gateway:requests_valid:rate5m
+        eval_time: 5m
+        exp_samples: []
+      - expr: llm_gateway:requests_5xx:rate5m
+        eval_time: 5m
+        exp_samples: []
+      - expr: llm_gateway:sli_5xx_error_ratio:rate5m
+        eval_time: 5m
+        exp_samples: []
+
+  # 1d. Multi-window [5m] vs [1h] burn-rate step test at eval_time=65m:
+  #     t=0..60m: 5997/min 200 + 3/min 502 (0.05% error rate)
+  #     t=61..65m: 5820/min 200 + 180/min 502 (3% error rate => 5m burn=30, 1h burn=3)
+  - interval: 1m
+    input_series:
+      - series: 'llm_gateway_request_latency_seconds_count{route="/v1/chat/completions",status="200"}'
+        values: '0+5997x60 365640+5820x4'
+      - series: 'llm_gateway_request_latency_seconds_count{route="/v1/chat/completions",status="502"}'
+        values: '100+3x60 460+180x4'
+    promql_expr_test:
+      - expr: llm_gateway:sli_5xx_error_ratio:rate5m
+        eval_time: 65m
+        exp_samples:
+          - labels: '{}'
+            value: 0.03
+      - expr: llm_gateway:sli_5xx_error_ratio:rate1h
+        eval_time: 65m
+        exp_samples:
+          - labels: '{}'
+            value: 0.003
+      - expr: llm_gateway:slo_error_budget_burn_rate:5m
+        eval_time: 65m
+        exp_samples:
+          - labels: '{}'
+            value: 30
+      - expr: llm_gateway:slo_error_budget_burn_rate:1h
+        eval_time: 65m
+        exp_samples:
+          - labels: '{}'
+            value: 3
+
+  # 2. Upstream 5xx > 5% triggers LlmGatewayUpstreamErrorOrFallbackHigh after 2m.
+  - interval: 1m
+    input_series:
+      - series: 'llm_gateway_request_latency_seconds_count{route="/v1/chat/completions",status="200"}'
+        values: '0+90x10'
+      - series: 'llm_gateway_request_latency_seconds_count{route="/v1/chat/completions",status="502"}'
+        values: '0+10x10'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: LlmGatewayUpstreamErrorOrFallbackHigh
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: LlmGatewayUpstreamErrorOrFallbackHigh
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: upstream-router
+            exp_annotations:
+              summary: "LLM gateway upstream degradation or circuit breaker open"
+              description: "Upstream 5xx error ratio > 5%, fallback rate > 0.1/s, or at least one candidate circuit breaker is open (state=2) for 2m."
+
+  # 3. Fallback rate > 0.1/s triggers LlmGatewayUpstreamErrorOrFallbackHigh after 2m.
+  - interval: 1m
+    input_series:
+      - series: 'llm_gateway_fallback_total{from_candidate="primary",reason="transport_error"}'
+        values: '0 0 0+12x10'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: LlmGatewayUpstreamErrorOrFallbackHigh
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: LlmGatewayUpstreamErrorOrFallbackHigh
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: upstream-router
+            exp_annotations:
+              summary: "LLM gateway upstream degradation or circuit breaker open"
+              description: "Upstream 5xx error ratio > 5%, fallback rate > 0.1/s, or at least one candidate circuit breaker is open (state=2) for 2m."
+
+  # 4. Soft circuit breaker open (state == 2) triggers LlmGatewayUpstreamErrorOrFallbackHigh.
+  - interval: 1m
+    input_series:
+      - series: 'llm_gateway_breaker_state{candidate="primary"}'
+        values: '2x10'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: LlmGatewayUpstreamErrorOrFallbackHigh
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: LlmGatewayUpstreamErrorOrFallbackHigh
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: upstream-router
+            exp_annotations:
+              summary: "LLM gateway upstream degradation or circuit breaker open"
+              description: "Upstream 5xx error ratio > 5%, fallback rate > 0.1/s, or at least one candidate circuit breaker is open (state=2) for 2m."
+
+  # 5. Gateway P99 latency > 2.0s triggers LlmGatewayHighP99Latency after 3m.
+  - interval: 1m
+    input_series:
+      - series: 'llm_gateway_request_latency_seconds_bucket{route="/v1/chat/completions",status="200",le="0.5"}'
+        values: '0+90x10'
+      - series: 'llm_gateway_request_latency_seconds_bucket{route="/v1/chat/completions",status="200",le="1"}'
+        values: '0+90x10'
+      - series: 'llm_gateway_request_latency_seconds_bucket{route="/v1/chat/completions",status="200",le="2.5"}'
+        values: '0+90x10'
+      - series: 'llm_gateway_request_latency_seconds_bucket{route="/v1/chat/completions",status="200",le="5"}'
+        values: '0+100x10'
+      - series: 'llm_gateway_request_latency_seconds_bucket{route="/v1/chat/completions",status="200",le="+Inf"}'
+        values: '0+100x10'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: LlmGatewayHighP99Latency
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: LlmGatewayHighP99Latency
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: gateway
+            exp_annotations:
+              summary: "LLM gateway P99 request latency exceeds 2.0s"
+              description: "Gateway end-to-end P99 request latency exceeded 2.0s over a 5m window for 3m."
+
+  # 6. Redis fail-open error rate > 0.01/s triggers LlmGatewayRedisErrorsDetected after 1m.
+  - interval: 1m
+    input_series:
+      - series: 'llm_gateway_redis_errors_total'
+        values: '0+3x10'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: LlmGatewayRedisErrorsDetected
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: LlmGatewayRedisErrorsDetected
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: rate-limiter-redis
+            exp_annotations:
+              summary: "LLM gateway Redis fail-open errors detected"
+              description: "Rate-limiter Redis fail-open error rate exceeded 0.01/s for 1m; rate limiting and budget gates are failing open."

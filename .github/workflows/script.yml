@@ -23,12 +23,21 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Check Bash syntax
-        run: bash -n scripts/k3s-install.sh
+        run: |
+          shopt -s nullglob
+          scripts=(scripts/*.sh)
+          [ "${#scripts[@]}" -gt 0 ] || { echo "no shell scripts found" >&2; exit 1; }
+          for f in "${scripts[@]}"; do
+            echo "Checking syntax: $f"
+            bash -n "$f"
+          done
 
       - name: Run ShellCheck when available
         run: |
+          shopt -s nullglob
+          scripts=(scripts/*.sh)
           if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck scripts/k3s-install.sh
+            shellcheck "${scripts[@]}"
           else
             echo "::notice::ShellCheck is unavailable; bash -n still passed."
           fi
