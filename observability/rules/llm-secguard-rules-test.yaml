@@ -31,47 +31,47 @@ tests:
       - expr: llm_gateway:requests_valid:rate5m
         eval_time: 5m
         exp_samples:
-          - labels: '{}'
+          - labels: '{__name__="llm_gateway:requests_valid:rate5m"}'
             value: 100
       - expr: llm_gateway:requests_5xx:rate5m
         eval_time: 5m
         exp_samples:
-          - labels: '{}'
+          - labels: '{__name__="llm_gateway:requests_5xx:rate5m"}'
             value: 0.05
       - expr: llm_gateway:sli_5xx_error_ratio:rate5m
         eval_time: 5m
         exp_samples:
-          - labels: '{}'
+          - labels: '{__name__="llm_gateway:sli_5xx_error_ratio:rate5m"}'
             value: 0.0005
       - expr: llm_gateway:sli_5xx_error_ratio:rate1h
         eval_time: 5m
         exp_samples:
-          - labels: '{}'
+          - labels: '{__name__="llm_gateway:sli_5xx_error_ratio:rate1h"}'
             value: 0.0005
       - expr: llm_gateway:sli_5xx_error_ratio:rate30d
         eval_time: 5m
         exp_samples:
-          - labels: '{}'
+          - labels: '{__name__="llm_gateway:sli_5xx_error_ratio:rate30d"}'
             value: 0.0005
       - expr: llm_gateway:slo_availability:ratio30d
         eval_time: 5m
         exp_samples:
-          - labels: '{}'
+          - labels: '{__name__="llm_gateway:slo_availability:ratio30d"}'
             value: 0.9995
       - expr: llm_gateway:slo_error_budget_burn_rate:5m
         eval_time: 5m
         exp_samples:
-          - labels: '{}'
+          - labels: '{__name__="llm_gateway:slo_error_budget_burn_rate:5m"}'
             value: 0.5
       - expr: llm_gateway:slo_error_budget_burn_rate:1h
         eval_time: 5m
         exp_samples:
-          - labels: '{}'
+          - labels: '{__name__="llm_gateway:slo_error_budget_burn_rate:1h"}'
             value: 0.5
       - expr: llm_gateway:slo_error_budget_remaining:ratio30d
         eval_time: 5m
         exp_samples:
-          - labels: '{}'
+          - labels: '{__name__="llm_gateway:slo_error_budget_remaining:ratio30d"}'
             value: 0.5
     alert_rule_test:
       - eval_time: 6m
@@ -97,47 +97,47 @@ tests:
       - expr: llm_gateway:requests_valid:rate5m
         eval_time: 5m
         exp_samples:
-          - labels: '{}'
+          - labels: '{__name__="llm_gateway:requests_valid:rate5m"}'
             value: 100
       - expr: llm_gateway:requests_5xx:rate5m
         eval_time: 5m
         exp_samples:
-          - labels: '{}'
+          - labels: '{__name__="llm_gateway:requests_5xx:rate5m"}'
             value: 0
       - expr: llm_gateway:sli_5xx_error_ratio:rate5m
         eval_time: 5m
         exp_samples:
-          - labels: '{}'
+          - labels: '{__name__="llm_gateway:sli_5xx_error_ratio:rate5m"}'
             value: 0
       - expr: llm_gateway:sli_5xx_error_ratio:rate1h
         eval_time: 5m
         exp_samples:
-          - labels: '{}'
+          - labels: '{__name__="llm_gateway:sli_5xx_error_ratio:rate1h"}'
             value: 0
       - expr: llm_gateway:sli_5xx_error_ratio:rate30d
         eval_time: 5m
         exp_samples:
-          - labels: '{}'
+          - labels: '{__name__="llm_gateway:sli_5xx_error_ratio:rate30d"}'
             value: 0
       - expr: llm_gateway:slo_availability:ratio30d
         eval_time: 5m
         exp_samples:
-          - labels: '{}'
+          - labels: '{__name__="llm_gateway:slo_availability:ratio30d"}'
             value: 1
       - expr: llm_gateway:slo_error_budget_burn_rate:5m
         eval_time: 5m
         exp_samples:
-          - labels: '{}'
+          - labels: '{__name__="llm_gateway:slo_error_budget_burn_rate:5m"}'
             value: 0
       - expr: llm_gateway:slo_error_budget_burn_rate:1h
         eval_time: 5m
         exp_samples:
-          - labels: '{}'
+          - labels: '{__name__="llm_gateway:slo_error_budget_burn_rate:1h"}'
             value: 0
       - expr: llm_gateway:slo_error_budget_remaining:ratio30d
         eval_time: 5m
         exp_samples:
-          - labels: '{}'
+          - labels: '{__name__="llm_gateway:slo_error_budget_remaining:ratio30d"}'
             value: 1
 
   # 1c. Only 400/429 rejections (zero valid traffic): outputs must be empty (no NaN/+Inf).
@@ -171,22 +171,22 @@ tests:
       - expr: llm_gateway:sli_5xx_error_ratio:rate5m
         eval_time: 65m
         exp_samples:
-          - labels: '{}'
+          - labels: '{__name__="llm_gateway:sli_5xx_error_ratio:rate5m"}'
             value: 0.03
       - expr: llm_gateway:sli_5xx_error_ratio:rate1h
         eval_time: 65m
         exp_samples:
-          - labels: '{}'
+          - labels: '{__name__="llm_gateway:sli_5xx_error_ratio:rate1h"}'
             value: 0.003
       - expr: llm_gateway:slo_error_budget_burn_rate:5m
         eval_time: 65m
         exp_samples:
-          - labels: '{}'
+          - labels: '{__name__="llm_gateway:slo_error_budget_burn_rate:5m"}'
             value: 30
       - expr: llm_gateway:slo_error_budget_burn_rate:1h
         eval_time: 65m
         exp_samples:
-          - labels: '{}'
+          - labels: '{__name__="llm_gateway:slo_error_budget_burn_rate:1h"}'
             value: 3
 
   # 2. Upstream 5xx > 5% triggers LlmGatewayUpstreamErrorOrFallbackHigh after 2m.
