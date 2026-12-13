@@ -114,6 +114,29 @@ helm template llm-secguard charts/llm-secguard -f charts/llm-secguard/values.ci.
 
 ---
 
+## Scripts & SOAR Webhook Environment Variables
+
+All runtime and installer variables below use safe defaults; **no secrets or credentials** are stored in this repository.
+
+| Component | Variable | Default | Purpose |
+| --- | --- | --- | --- |
+| **SOAR Webhook** (`app.py`) | `PORT` | `8080` | HTTP listen port serving `GET /healthz` and `POST /alert` |
+| **SOAR Webhook** (`app.py`) | `ALLOWED_NAMESPACES` | `llm-secguard` | Comma-separated namespace allowlist eligible for auto-quarantine |
+| **SOAR Webhook** (`app.py`) | `TRIGGER_PRIORITIES` | `critical,error,warning` | Comma-separated Falco alert priorities that trigger quarantine |
+| **SOAR Webhook** (`app.py`) | `QUARANTINE_LABEL_KEY` | `quarantine` | Pod label key patched via K8s API on alerted Pods |
+| **SOAR Webhook** (`app.py`) | `QUARANTINE_LABEL_VALUE` | `true` | Pod label value patched to activate deny-all NetworkPolicy |
+| **SOAR Webhook** (`app.py`) | `SA_TOKEN_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/token` | In-cluster ServiceAccount bearer token path |
+| **SOAR Webhook** (`app.py`) | `SA_CA_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt` | In-cluster Kubernetes API CA certificate path |
+| **W6 Installer** (`w6-falco-install.sh`) | `FALCO_CHART_VERSION` | `4.15.0` | Pinned `falcosecurity/falco` Helm chart version (`latest` forbidden) |
+| **W6 Installer** (`w6-falco-install.sh`) | `FALCO_NAMESPACE` / `SECURITY_NAMESPACE` | `falco` / `security` | Target namespaces for Falco DaemonSet and SOAR Webhook |
+| **W6 Installer** (`w6-falco-install.sh`) | `FALCO_MIN_AVAILABLE_MEMORY_MIB` | `800` | Sets `MIN_AVAILABLE_MEMORY_MIB` pre-flight `MemAvailable` guardrail (MiB) |
+| **W4 Installer** (`w4-monitoring-install.sh`) | `PROMETHEUS_CHART_VERSION` / `GRAFANA_CHART_VERSION` | `30.0.0` / `8.5.0` | Pinned Prometheus & Grafana Helm chart versions (`latest` forbidden) |
+| **W4 Installer** (`w4-monitoring-install.sh`) | `MONITORING_NAMESPACE` | `monitoring` | Target namespace for Prometheus and Grafana |
+| **W4 Installer** (`w4-monitoring-install.sh`) | `MONITORING_MIN_AVAILABLE_MEMORY_MIB` | `800` | Sets `MIN_AVAILABLE_MEMORY_MIB` pre-flight `MemAvailable` guardrail (MiB) |
+| **W3 Installer** (`k3s-install.sh`) | `K3S_MIN_AVAILABLE_MEMORY_MIB` | `500` | Sets `MIN_AVAILABLE_MEMORY_MIB` pre-flight `MemAvailable` guardrail (MiB) |
+
+---
+
 ## Related Repository
 
 - [**llm-secguard**](https://github.com/DeltMchey/llm-secguard) — FastAPI OpenAI-compatible AI Security Gateway, Redis+Lua rate limiter/budget gate, bilingual input guard, checksum-verified PII output masker, async PostgreSQL audit trail, and Promptfoo red-team suite.
