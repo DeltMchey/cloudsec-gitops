@@ -34,6 +34,13 @@ config:
   rateLimitRefillPerSec: "5"
   tokenBudgetPerTenant: "200000"
   tokenEstimateDefaultMaxTokens: "256"
+  semanticCacheEnabled: "true"
+  semanticCacheThreshold: "0.85"
+  semanticCacheTtlSeconds: "300"
+  semanticCacheMaxEntries: "200"
+  semanticCacheMaxChars: "4000"
+  semanticCacheMaxTemperature: "0.3"
+  semanticCacheBypassTenants: ""
 
 service:
   type: NodePort

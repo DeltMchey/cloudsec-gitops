@@ -105,6 +105,20 @@ spec:
               value: {{ .Values.config.tokenBudgetPerTenant | quote }}
             - name: TOKEN_ESTIMATE_DEFAULT_MAX_TOKENS
               value: {{ .Values.config.tokenEstimateDefaultMaxTokens | quote }}
+            - name: SEMANTIC_CACHE_ENABLED
+              value: {{ .Values.config.semanticCacheEnabled | quote }}
+            - name: SEMANTIC_CACHE_THRESHOLD
+              value: {{ .Values.config.semanticCacheThreshold | quote }}
+            - name: SEMANTIC_CACHE_TTL_SECONDS
+              value: {{ .Values.config.semanticCacheTtlSeconds | quote }}
+            - name: SEMANTIC_CACHE_MAX_ENTRIES
+              value: {{ .Values.config.semanticCacheMaxEntries | quote }}
+            - name: SEMANTIC_CACHE_MAX_CHARS
+              value: {{ .Values.config.semanticCacheMaxChars | quote }}
+            - name: SEMANTIC_CACHE_MAX_TEMPERATURE
+              value: {{ .Values.config.semanticCacheMaxTemperature | quote }}
+            - name: SEMANTIC_CACHE_BYPASS_TENANTS
+              value: {{ .Values.config.semanticCacheBypassTenants | quote }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           securityContext:
