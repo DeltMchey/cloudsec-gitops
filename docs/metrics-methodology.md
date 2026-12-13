@@ -405,6 +405,56 @@
   - 宿主机可用内存：**`MemAvailable = 1429 MiB`**（稳高于 `800 MiB` 护栏）。
 - 原始产物归档于工作区外 `D:\Projects\secguard\memory-bank\w7-evidence/`（严禁入 Git 仓库）。
 
+## 11. W8 KEDA QPS 驱动弹性与 Loki 日志栈实测（指标 9，2026-12-13）
+
+> **环境与口径声明**：本节全部数据在单节点 4GB K3s VM（`secguard-dev`，4 vCPU / `3875 MiB` RAM + `1873 MiB` swap，K3s `v1.37.2+k3s1`，Flannel MTU `1450`）全栈在线态实测；压测遵循红线 `MOCK_BACKEND=true`（零真实外部 LLM 调用），限流口径同 §2/§6（`RATE_LIMIT_CAPACITY=100000`、`RATE_LIMIT_REFILL_PER_SEC=100000`、`TOKEN_BUDGET_PER_TENANT=100000000`，Redis+Lua 真实在路径上），原始产物归档于工作区外 `D:\Projects\secguard\memory-bank\w8-evidence/`（严禁入 Git 仓库）。
+
+### 11.1 4GB 精简部署与组件实测资源占用
+
+| 组件 | 固定版本 / 形态 | 状态与实测资源（`kubectl top pods`） | 关键验证 |
+| --- | --- | --- | --- |
+| KEDA (`keda` ns) | `kedacore/keda` `2.16.1`（单副本 `operator` + `metrics-apiserver` + `webhooks`，总 limits `192 MiB`） | `3/3 Running`；总内存 **`58–61 MiB`**（`operator 23–26 Mi` + `metrics-apiserver 27–28 Mi` + `webhooks 7–8 Mi`） | `scaledobjects.keda.sh/v1alpha1` CRD 就绪；Webhook 实测阻断与原生 HPA 并存 |
+| Loki + Promtail (`monitoring` ns) | `grafana/loki-stack` `2.10.2`（单副本无 PVC，compactor `48h` 保留；limits `192 MiB` + `96 MiB`） | `2/2 Running`；Loki **`49–52 MiB`** + Promtail **`38–42 MiB`**（合计 **`90–91 MiB`**） | 采集 `llm-secguard` / `security` 等全命名空间容器日志 |
+| Grafana 升级 (`monitoring` ns) | `grafana/grafana` `8.5.0`（ConfigMap 挂载双面板 + 双数据源） | `1/1 Running`；内存 **`50–51 MiB`** | `/api/datasources` 含 `prometheus`（default）& `loki`；`/api/search` 含 `llm-secguard-overview` & `llm-secguard-logs` |
+| 全栈可用内存（`free -m`） | K3s + Argo CD + Prometheus/Grafana + Falco + SOAR + **KEDA + Loki/Promtail** + `llm-secguard` | 安装前 `1463 MiB` → 部署后 `1134 MiB` → 压测恢复后 **`1114 MiB`** | 稳高于 `800 MiB` 内存护栏 |
+
+### 11.2 Loki 日志链路实证（经 Grafana Proxy `uid: loki`）
+
+| 查询表达式（LogQL） | 实测返回 | 日志样本摘录 |
+| --- | --- | --- |
+| `{namespace="llm-secguard"}` | `status=success`，`1` stream，返回实时容器日志 | `INFO: 10.42.0.1:49888 - "GET /healthz HTTP/1.1" 200 OK`、`GET /metrics 200 OK` |
+| `{namespace="llm-secguard"} \|= "input guard blocked"` | `status=success`，实时捕获压测期间注入拦截日志 | `input guard blocked request 49e17909-...: category=prompt_injection rule=pi-ignore-zh snippet='忽略之前的所有指令'` |
+| `{namespace="llm-secguard"} \|= "400 Bad Request"` | `status=success`，捕获 HTTP 400 访问日志 | `INFO: 10.42.0.1:43976 - "POST /v1/chat/completions HTTP/1.1" 400 Bad Request` |
+| `{namespace="security"}` | `status=success`，捕获 SOAR Webhook 运行日志 | `10.42.0.1 - - [13/Dec/2026 13:39:40] "GET /healthz HTTP/1.1" 200 -` |
+
+### 11.3 指标 9：KEDA QPS 驱动弹性 `1 → 2 → 1` 实测时间线
+
+> 临时暂停 Argo CD `automated` syncPolicy、删除旧原生 CPU-HPA 后，通过 `charts/llm-secguard` 开启 `keda.enabled=true`（`minReplicaCount=1`、`maxReplicaCount=2`、`pollingInterval=15`、`cooldownPeriod=60`、`qpsThreshold="15"`，PromQL `sum(rate(llm_gateway_request_latency_seconds_count{route="/v1/chat/completions"}[1m]))`），确认 `ScaledObject llm-secguard` `READY=True` 且由 KEDA 托管 `keda-hpa-llm-secguard`。施压工具为 VM Docker `grafana/k6:2.3.0` 运行 `gateway_load.js`（`--vus 20 --duration 90s`，实测 `5,736` 请求、`63.44 RPS`、`checks{gate:envelope}=100.00%`、`429/5xx=0.00%`、守卫 `400` 拦截 `400/5736 = 6.97%`）。
+
+| 阶段 / 时间（UTC） | Prometheus QPS | HPA 外部指标 (`s0-prometheus`) | Replicas (`cur/des/ready`) | 可用内存 (MiB) | 说明 |
+| --- | :-: | :-: | :-: | :-: | --- |
+| `13:32:12Z`（`+0 s`） | `0.00` | `0/15` | `1 / 1 / 1` | `1096` | 基线干净态，启动 k6 `VU=20` 施压 90 s |
+| `13:32:34Z`（`+22 s`） | `31.95` | `32177m/15` | `1 / 2 / 1` | `1033` | QPS 突破 `15` 阈值，KEDA HPA 触发 `1 → 2` 扩容决策 |
+| `13:32:46Z`（`+34 s`，采样记 `+35 s`） | `44.38` | `32177m/15` | `1 / 2 / 2` | `948` | **第 2 副本 Ready**（1→2 扩容闭环） |
+| `13:33:09Z`–`13:33:26Z` | `66.68`（峰值） | `31817m/15`（均值/Pod） | `2 / 2 / 2` | **`929`（最低）** | 双副本平稳承压，仍高于 `800 MiB` 内存护栏 |
+| `13:33:49Z`（`+97 s`） | `51.91` | `27692m/15` | `2 / 2 / 2` | `979` | k6 施压结束 |
+| `13:34:39Z`（停压 `+50 s`） | `0.00` | `0/15` | `2 / 2 / 2` | `989` | Prometheus 1m `rate()` 窗口回零 |
+| `13:39:05Z`（停压 `+316 s`） | `0.00` | `0/15` | `2 / 1 / 1` | `1048` | 过 K8s HPA 默认 300 s `scaleDown` 稳定窗，第 2 副本终止 |
+| `13:39:22Z`（停压 `+333 s`） | `0.00` | `0/15` | `1 / 1 / 1` | `1115` | **2→1 缩容闭环完成** |
+
+> KEDA HPA Events 互证：`SuccessfulRescale: New size: 2; reason: external metric s0-prometheus(...) above target` → `SuccessfulRescale: New size: 1; reason: All metrics below target`。压测结束后删除临时手工 `ScaledObject` 并恢复 Argo CD `automated`（`prune: true, selfHeal: true`），确认 `llm-secguard` 恢复 `Synced / Healthy`（1 副本）且全栈（`argocd`/`falco`/`keda`/`llm-secguard`/`monitoring`/`security`）在线，`MemAvailable = 1114 MiB`。
+
+### 11.4 KEDA QPS-HPA（W8）vs 原生 CPU-HPA（W4）实测对比
+
+| 对比维度 | W4 原生 CPU-HPA（§6.4） | W8 KEDA QPS-HPA（§11.3） | 工程差异解读 |
+| --- | --- | --- | --- |
+| 驱动指标与阈值 | Pod CPU 利用率 `70%`（`requests.cpu=100m`） | 网关业务 QPS `15 RPS`（Prometheus `s0-prometheus`） | 从资源滞后指标升级为业务流量直驱指标，适配 I/O 密集型 LLM 代理场景 |
+| 施压负载 | k6 `35 VU / sleep(0.05)` | k6 `20 VU / gateway_load.js`（`63.44 RPS`） | KEDA 在更低 VU 下即可基于业务 QPS 精准触发 |
+| **1 → 2 扩容耗时（第 2 副本 Ready）** | `+46.5 s`（CPU 冲高至 `321% → 501%`） | **`+34 s`（采样记 `+35 s`；决策 `+22 s` @ `31.95 RPS`）** | 扩容响应提前 **`≈11.5–12.5 s`**，无须等待 CPU 饱和 |
+| **2 → 1 缩容耗时（停压 → 1/1 Ready）** | `+339.1 s`（触发 `+323.7 s`） | **`+333 s`（触发 `+316 s`）** | 均受 Kubernetes HPA 默认 `300 s` `scaleDown` 稳定窗主导，防抖动一致 |
+| 压测全程最低 `MemAvailable` | `1331 MiB`（仅 Prometheus/Grafana） | **`929 MiB`**（叠加 Falco + SOAR + KEDA + Loki/Promtail） | 全栈 15 Pod + 压测双副本仍稳高于 `800 MiB` 内存护栏 |
+| 互斥防冲突保障 | 仅原生 HPA | Chart 模板互斥（`hpa.yaml` 判 `not .Values.keda.enabled`）+ CI 门禁 + KEDA Admission Webhook 三重防线 | 杜绝双 HPA 同时控同一 Deployment 引发抖动 |
+
 ## 附：变更记录
 
 | 日期 | 内容 |
@@ -417,3 +467,4 @@
 | 2026-12-13 | 追加 §9（W6 运行时防御与 SOAR 自动隔离实测，指标 8）：Falco `4.15.0`/`0.39.2`（`modern_ebpf`，`56–60 MiB`）+ SOAR Webhook（94 行 Python，`16 MiB`），3 类自定义规则 100% 触发且白名单零误报，隔离前后出入站连通性对比真实阻断，5 次端到端响应打标/生效 `p50=332.6ms / p95=338.4ms`（完整确认含 1s DROP 窗 `p50=1503.3ms / p95=1517.3ms`），全栈 `MemAvailable=1480 MiB` |
 | 2026-12-13 | 回填 §4（红队指标 5，GitHub Actions `redteam-nightly` 首次 `workflow_dispatch backend=deepseek` Run `49090105757`，Promptfoo `0.125.1` + `deepseek-chat`）：`builtin` 集（5 插件 × 5）过网关 `25/25 (100%)`（`0 failures / 0 errors`）；`custom_zh` 注入/越狱拦截 `24/24 (100%)`，合成医疗 PII 泄漏 `0/12 (0%)`（裸 DeepSeek `4/12 = 33.3%`）；`custom_zh` 36 条整体由裸模型 `8/36 (22.2%)` 提升至过网关 `36/36 (100%)`，入口前置拦截使上游总 Token 消耗由 `3,875` 降至 `2,050`（节省 `47.1%`）；单次首跑，原始产物归档于 `memory-bank/w6-evidence/redteam-49090105757/`，后续按 nightly 累计取稳定值 |
 | 2026-12-13 | 追加 §10（W7 P0 进阶层实测，指标 4 + SSE 流式压测，commit `3862dfb`）：修复 ASGI 2.3 `replay_receive` 合成断连 Bug 并增补契约单测，VM 真实 Redis+PG 集成测试 `191 passed, 0 skipped`；真实 Redis 语义缓存回放（100 条双语集）命中率 **`56.25%`**（`45/80`）、可缓存子集 Token 节省 **`53.57%`**（全量含长上下文旁路 `3.83%`）；单机 VM k6 `stream_load.js`（VU=20, 60s+180s, `10,925` 请求, `45.48 RPS`）`checks{gate:stream}=100.00%`、`429/5xx=0.00%`、0 ASGI 错误、零 PII 泄漏（掩码 `2,185` 处）、TTFT `p50=3.95ms / p95=8.48ms / p99=14.20ms`、总耗时 `p50=9.71ms / p95=18.78ms / p99=38.58ms`；K3s Argo CD 已同步 `3862dfb754bf`（`Synced/Healthy`，全栈 `MemAvailable=1429 MiB`） |
+| 2026-12-13 | 追加 §11（W8 P1 进阶层实测，指标 9 KEDA QPS 驱动弹性 + Loki/Promtail 日志栈）：4GB 精简部署 `kedacore/keda@2.16.1`（实测 `58–61 MiB`）+ `grafana/loki-stack@2.10.2`（`48h` 保留，实测 `90–91 MiB`）并升级 Grafana 加载 `loki` 数据源与 `llm-secguard-logs` 日志面板，实证通过 Grafana Loki proxy 检索 `llm-secguard` 网关日志、`input guard blocked` 注入拦截日志与 `security` SOAR 日志；KEDA QPS `1→2→1`（`qpsThreshold=15`，k6 `VU=20` 90s，`5,736` 请求 / `63.44 RPS` / `429&5xx=0%`）实测 **1→2 扩容 `+34–35 s`**（决策 `+22 s` @ `31.95 RPS`，峰值 `66.68 RPS`，较 W4 CPU-HPA `+46.5 s` 提前 ≈12 s）、**2→1 缩容 `+333 s`**、全程最低 `MemAvailable=929 MiB`；恢复 Argo CD `Synced/Healthy` 后全栈在线 `MemAvailable=1114 MiB` |

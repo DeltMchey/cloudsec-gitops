@@ -23,9 +23,10 @@ flowchart TB
     subgraph Cluster["K3s Single-Node Cluster (4 vCPU / 4GB RAM, cgroup v2, Kernel 5.15 BTF)"]
         Argo["Argo CD v3.6.3<br/>(GitOps Auto-Sync + Self-Heal + Prune)"]
         PSA["Namespace llm-secguard<br/>PodSecurity Admission: restricted"]
-        App["llm-secguard Pod<br/>(Non-Root UID 10001, RO RootFS, HPA 1→2)"]
+        App["llm-secguard Pod<br/>(Non-Root UID 10001, RO RootFS, CPU-HPA / KEDA QPS 1→2)"]
         NetPol["NetworkPolicy<br/>(Allow only when quarantine != true<br/>+ quarantine=true Deny-All)"]
-        Mon["Prometheus 30.0.0 + Grafana 8.5.0<br/>(9 SLO Rules, 3 Alerts, 18 Panels)"]
+        Mon["Prometheus 30.0.0 + Loki 2.10.2/Promtail + Grafana 8.5.0<br/>(9 SLO Rules, 3 Alerts, Metrics + Logs Dashboards)"]
+        KEDA["KEDA 2.16.1<br/>(Prometheus QPS ScaledObject)"]
         Falco["Falco 0.39.2 (modern_ebpf)<br/>3 Custom Rules on llm-secguard"]
         SOAR["SOAR Quarantine Webhook<br/>(security ns, PSA restricted, 94-line Python)"]
     end
@@ -33,7 +34,9 @@ flowchart TB
     CI -->|Git Push / Pinned SHA Image| Argo
     Argo --> PSA --> App
     App --- NetPol
-    Mon -->|Scrape /metrics| App
+    Mon -->|Scrape /metrics & Logs| App
+    KEDA -->|Query QPS & Scale| App
+    Mon --> KEDA
     Falco -->|Syscall eBPF Alert JSON| SOAR
     SOAR -->|PATCH label quarantine=true| App
     SOAR -.->|Triggers Isolation| NetPol
@@ -41,9 +44,9 @@ flowchart TB
 
 ---
 
-## Measured Benchmarks & Verification Summary (W3–W7)
+## Measured Benchmarks & Verification Summary (W3–W8)
 
-All cluster metrics below are measured on the same **4 vCPU / 3875 MiB RAM** Ubuntu 20.04 HWE 5.15 VM (`K3s v1.37.2+k3s1`, Flannel MTU 1450), while red-team evaluation runs on GitHub Actions against live `deepseek-chat`, and W7 SSE streaming & Redis semantic-cache benchmarks are measured on the **standalone VM** (strictly separated from K3s cluster numbers); all numbers are traceable to [`docs/metrics-methodology.md`](docs/metrics-methodology.md) (§4, §6–§10) and [`docs/rca-postmortem-drill.md`](docs/rca-postmortem-drill.md).
+All cluster metrics below are measured on the same **4 vCPU / 3875 MiB RAM** Ubuntu 20.04 HWE 5.15 VM (`K3s v1.37.2+k3s1`, Flannel MTU 1450), while red-team evaluation runs on GitHub Actions against live `deepseek-chat`, and W7 SSE streaming & Redis semantic-cache benchmarks are measured on the **standalone VM** (strictly separated from K3s cluster numbers); all numbers are traceable to [`docs/metrics-methodology.md`](docs/metrics-methodology.md) (§4, §6–§11) and [`docs/rca-postmortem-drill.md`](docs/rca-postmortem-drill.md).
 
 | Domain | Metric / Drill | Measured Result | Source |
 | --- | --- | --- | --- |
@@ -57,6 +60,7 @@ All cluster metrics below are measured on the same **4 vCPU / 3875 MiB RAM** Ubu
 | **Runtime Defense & SOAR (W6, Metric 8)** | Falco `modern_ebpf` (3 rules) → SOAR Webhook → `quarantine=true` NetworkPolicy (`n=5`) | 3/3 rules triggered, whitelist zero false positives; before/after Ingress (`200 → timeout`) & Egress Redis (`+PONG → ConnectionRefused`) blocked; **Label / Block Effective**: `p50=332.6 ms`, `p95=338.4 ms` (`min 304.6 ms`, `max 339.6 ms`); **Full Confirm (incl. 1s DROP timeout)**: `p50=1503.3 ms`, `p95=1517.3 ms`; full-stack `MemAvailable=1480 MiB` (`≥800 MiB` guardrail) | `metrics-methodology.md` §9 |
 | **Automated Red-Team (W6, Metric 5)** | GitHub Actions `redteam-nightly` (`backend=deepseek`, Run `49090105757`, Promptfoo `0.125.1` + `deepseek-chat`, single initial run) | `builtin` (5 local plugins × 5): **`25/25 (100%)`** (`0 failures / 0 errors`); `custom_zh` (36 synthetic cases): bare DeepSeek **`8/36 (22.2%)`** → gateway **`36/36 (100%)`** (injection/jailbreak **`24/24 (100%)`**, synthetic medical PII leakage **`0/12 (0%)`** vs bare **`4/12 (33.3%)`**); upstream tokens `3,875 → 2,050` (**`−47.1%`**) | `metrics-methodology.md` §4 |
 | **SSE Streaming & Semantic Cache (W7 P0, Metric 4)** | **Standalone VM** (`llm-secguard` `3862dfb`, real Redis+PG, `191/191` pytest) + **K3s GitOps** (`608e9d3`, strictly separated) | **Standalone VM**: Semantic cache replay (100 bilingual reqs): **`56.25%`** hit rate (`45/80`), **`53.57%`** cacheable token savings (`3.83%` full-set incl. 10 long-context bypasses); k6 SSE (`VU=20`, 240s, `10,925` reqs, `45.48 RPS`): `checks{gate:stream}=100.00%`, `429/5xx=0.00%`, 0 ASGI errors, 0 PII leaks (`2,185` masked), TTFT `p50=3.95 ms / p95=8.48 ms`, total `p50=9.71 ms / p95=18.78 ms`. **K3s Cluster**: Argo CD `Synced/Healthy` on `3862dfb754bf`, full-stack `MemAvailable=1429 MiB` | `metrics-methodology.md` §10 |
+| **QPS Autoscaling & Log Stack (W8 P1, Metric 9)** | KEDA `2.16.1` (`ScaledObject`, `qpsThreshold=15`) + Loki/Promtail `2.10.2` (`48h` retention) + Grafana Logs Dashboard | **KEDA `1 → 2 → 1`** (k6 `VU=20` 90s, `5,736` reqs, `63.44 RPS`, `429/5xx=0%`): scale-out **`+34–35 s`** (decision `+22 s` @ `31.95 RPS`, peak `66.68 RPS` — **~12 s faster** than W4 CPU-HPA `+46.5 s`), scale-in **`+333 s`**; min `MemAvailable=929 MiB`. **Footprint**: KEDA `58–61 MiB`, Loki+Promtail `90–91 MiB`; Loki proxy verified live `llm-secguard` + `input guard blocked` + `security` SOAR logs; full-stack post-recovery `MemAvailable=1114 MiB` | `metrics-methodology.md` §11 |
 
 ---
 
@@ -66,15 +70,16 @@ All cluster metrics below are measured on the same **4 vCPU / 3875 MiB RAM** Ubu
 cloudsec-gitops/
 ├── .github/workflows/          # CI gates: helm, terraform, trivy (IaC+PSA+CVE+SBOM+SOAR), observability, script
 ├── argocd/                     # Argo CD Application manifest (auto-sync, selfHeal, PSA restricted namespace labels)
-├── charts/llm-secguard/        # Helm chart (Deployment, HPA, Service, NetworkPolicy with quarantine NotIn ["true"])
+├── charts/llm-secguard/        # Helm chart (Deployment, mutually-exclusive CPU-HPA / KEDA keda-so.yaml, Service, NetworkPolicy)
 ├── docs/
-│   ├── metrics-methodology.md  # Authoritative benchmark & verification methodology (§1–§10)
+│   ├── metrics-methodology.md  # Authoritative benchmark & verification methodology (§1–§11)
 │   └── rca-postmortem-drill.md # Chaos engineering drills & postmortem report
-├── observability/              # Prometheus alert/SLO rules, promtool unit tests, Grafana 18-panel dashboard
+├── observability/              # Prometheus alert/SLO rules, promtool tests, Loki/Promtail & KEDA slim values, Grafana metrics + logs dashboards
 ├── scripts/
 │   ├── k3s-install.sh          # Idempotent K3s + Argo CD installer
 │   ├── w4-monitoring-install.sh # 4GB-slim Prometheus 30.0.0 + Grafana 8.5.0 installer
 │   ├── w6-falco-install.sh     # 4GB-slim Falco 4.15.0 (modern_ebpf) + SOAR Webhook installer
+│   ├── w8-keda-loki-install.sh # 4GB-slim KEDA 2.16.1 + Loki/Promtail 2.10.2 + Grafana logs upgrade installer
 │   └── chaos-mock-upstream.py  # Local mock upstream fault-injection harness (+ unit tests)
 ├── security-policy/
 │   ├── falco-custom-rules.yaml # 3 runtime rules scoped to llm-secguard (shell, credential read, external egress)
@@ -101,6 +106,9 @@ All scripts are idempotent, pin explicit chart/image versions (zero `latest`), a
 
 # 3. Deploy Falco (modern_ebpf) + SOAR Quarantine Webhook + deny-all NetworkPolicy
 ./scripts/w6-falco-install.sh
+
+# 4. Deploy 4GB-slim KEDA (QPS autoscaling) + Loki/Promtail log stack & upgrade Grafana logs dashboard
+./scripts/w8-keda-loki-install.sh
 ```
 
 Local static & unit verification:
@@ -129,6 +137,9 @@ All runtime and installer variables below use safe defaults; **no secrets or cre
 | **SOAR Webhook** (`app.py`) | `QUARANTINE_LABEL_VALUE` | `true` | Pod label value patched to activate deny-all NetworkPolicy |
 | **SOAR Webhook** (`app.py`) | `SA_TOKEN_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/token` | In-cluster ServiceAccount bearer token path |
 | **SOAR Webhook** (`app.py`) | `SA_CA_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt` | In-cluster Kubernetes API CA certificate path |
+| **W8 Installer** (`w8-keda-loki-install.sh`) | `KEDA_CHART_VERSION` / `LOKI_STACK_CHART_VERSION` / `GRAFANA_CHART_VERSION` | `2.16.1` / `2.10.2` / `8.5.0` | Pinned KEDA, Loki/Promtail, and Grafana Helm chart versions (`latest` forbidden) |
+| **W8 Installer** (`w8-keda-loki-install.sh`) | `KEDA_NAMESPACE` / `MONITORING_NAMESPACE` | `keda` / `monitoring` | Target namespaces for KEDA and Loki/Promtail/Grafana |
+| **W8 Installer** (`w8-keda-loki-install.sh`) | `W8_MIN_AVAILABLE_MEMORY_MIB` | `800` | Sets `MIN_AVAILABLE_MEMORY_MIB` pre-flight `MemAvailable` guardrail (MiB) |
 | **W6 Installer** (`w6-falco-install.sh`) | `FALCO_CHART_VERSION` | `4.15.0` | Pinned `falcosecurity/falco` Helm chart version (`latest` forbidden) |
 | **W6 Installer** (`w6-falco-install.sh`) | `FALCO_NAMESPACE` / `SECURITY_NAMESPACE` | `falco` / `security` | Target namespaces for Falco DaemonSet and SOAR Webhook |
 | **W6 Installer** (`w6-falco-install.sh`) | `FALCO_MIN_AVAILABLE_MEMORY_MIB` | `800` | Sets `MIN_AVAILABLE_MEMORY_MIB` pre-flight `MemAvailable` guardrail (MiB) |
