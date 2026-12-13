@@ -1,0 +1,119 @@
+# cloudsec-gitops
+
+Cloud-native **DevSecOps Pipeline**, **GitOps Platform**, and **eBPF Runtime Defense** foundation built to deploy, observe, harden, and protect [**llm-secguard**](https://github.com/DeltMchey/llm-secguard).
+
+> **Companion Application Repository**: [**llm-secguard**](https://github.com/DeltMchey/llm-secguard) — High-concurrency AI Security Gateway & Automated Red-Team Platform deployed by this repository's Helm Chart and Argo CD Application.
+
+> **Compliance & Data Disclaimer**:
+> 1. Security baselines in [`security-policy/hkma-tmc1-mapping.md`](security-policy/hkma-tmc1-mapping.md) reference **selected technical controls** from HKMA SPM **TM-C-1** (Nov 2024 revision) and **TM-G-1** (Sections 3–6) for engineering traceability. **This repository does not claim full regulatory compliance or third-party certification.**
+> 2. All test/evaluation data is synthetic (Faker-generated); **zero real personal data or live secrets** exist in this repository.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TB
+    subgraph CI["Shift-Left DevSecOps CI (GitHub Actions)"]
+        TF["Terraform EKS IaC<br/>(fmt / validate / offline plan)"]
+        HelmCI["Helm Lint & Template<br/>+ ShellCheck / SOAR Unit Tests"]
+        Trivy["Trivy v0.77.0 Gate<br/>(IaC + Negative PSA Test + Image CVE=0 + CycloneDX SBOM)"]
+    end
+
+    subgraph Cluster["K3s Single-Node Cluster (4 vCPU / 4GB RAM, cgroup v2, Kernel 5.15 BTF)"]
+        Argo["Argo CD v3.6.3<br/>(GitOps Auto-Sync + Self-Heal + Prune)"]
+        PSA["Namespace llm-secguard<br/>PodSecurity Admission: restricted"]
+        App["llm-secguard Pod<br/>(Non-Root UID 10001, RO RootFS, HPA 1→2)"]
+        NetPol["NetworkPolicy<br/>(Allow only when quarantine != true<br/>+ quarantine=true Deny-All)"]
+        Mon["Prometheus 30.0.0 + Grafana 8.5.0<br/>(9 SLO Rules, 3 Alerts, 18 Panels)"]
+        Falco["Falco 0.39.2 (modern_ebpf)<br/>3 Custom Rules on llm-secguard"]
+        SOAR["SOAR Quarantine Webhook<br/>(security ns, PSA restricted, 94-line Python)"]
+    end
+
+    CI -->|Git Push / Pinned SHA Image| Argo
+    Argo --> PSA --> App
+    App --- NetPol
+    Mon -->|Scrape /metrics| App
+    Falco -->|Syscall eBPF Alert JSON| SOAR
+    SOAR -->|PATCH label quarantine=true| App
+    SOAR -.->|Triggers Isolation| NetPol
+```
+
+---
+
+## Measured Benchmarks & Verification Summary (W3–W6)
+
+All metrics below are measured on the same **4 vCPU / 3875 MiB RAM** Ubuntu 20.04 HWE 5.15 VM (`K3s v1.37.2+k3s1`, Flannel MTU 1450) and strictly traceable to [`docs/metrics-methodology.md`](docs/metrics-methodology.md) (§6–§9) and [`docs/rca-postmortem-drill.md`](docs/rca-postmortem-drill.md).
+
+| Domain | Metric / Drill | Measured Result | Source |
+| --- | --- | --- | --- |
+| **GitOps (W3)** | K3s bootstrap / Helm install / Argo CD initial `Synced+Healthy` | `≈3 min` / `23 s` / `60 s` (Argo footprint `87 MiB`) | `metrics-methodology.md` §7.1 |
+| **GitOps Drift & Rollback (W3)** | Manual `kubectl scale` drift recovery / `git revert` rollback | `323 s` (HPA stabilization) / `≈305 s` (`git revert` + Argo poll) | `metrics-methodology.md` §7.2 |
+| **K3s Load Test (W4)** | Single-replica VU=20 (`gateway_load.js`), Profile A vs D (20 rules) | Profile A: `p95=10.27 ms`, `RPS=46.31`; Profile D: `p95=11.52 ms`, `RPS=46.08` (`429/5xx=0%`); in-process guard: **`30.9 µs` / `34.8 µs`** | `metrics-methodology.md` §6.2–6.3 |
+| **Autoscaling (W4)** | HPA `1 → 2 → 1` (`CPU 70%`, 35 VU load) | Scale-out `+46.5 s` (`CPU 321%→501%`), scale-in `+339.1 s` (300 s window); min `MemAvailable=1331 MiB` | `metrics-methodology.md` §6.4 |
+| **Chaos Drill A (W4)** | Redis Pod deletion & gateway fail-open | Recovery **`2.62 s`** (`142/142` HTTP `200`, 3 fail-open), alert `pending→firing→inactive` | `rca-postmortem-drill.md` |
+| **Chaos Drill B (W4)** | Primary upstream timeout injection & Fallback / Circuit Breaker | Fallback at `2.01 s`, breaker `open` at `+6.46 s` (`438/438` HTTP `200`, `0` 502), MTTR **`5.45 s`** | `rca-postmortem-drill.md` |
+| **Supply Chain & PSA (W5)** | Multi-stage image shrink, Trivy `HIGH/CRITICAL` CVE gate, PSA `restricted` | Image **`−79.91%`** (`1122.05 MB → 225.39 MB`); CVEs **`16 → 0`** + CycloneDX SBOM; 3/3 privileged/root Pod rejections (`Forbidden`) | `metrics-methodology.md` §8 |
+| **Runtime Defense & SOAR (W6, Metric 8)** | Falco `modern_ebpf` (3 rules) → SOAR Webhook → `quarantine=true` NetworkPolicy (`n=5`) | 3/3 rules triggered, whitelist zero false positives; before/after Ingress (`200 → timeout`) & Egress Redis (`+PONG → ConnectionRefused`) blocked; **Label / Block Effective**: `p50=332.6 ms`, `p95=338.4 ms` (`min 304.6 ms`, `max 339.6 ms`); **Full Confirm (incl. 1s DROP timeout)**: `p50=1503.3 ms`, `p95=1517.3 ms`; full-stack `MemAvailable=1480 MiB` (`≥800 MiB` guardrail) | `metrics-methodology.md` §9 |
+
+---
+
+## Repository Map
+
+```text
+cloudsec-gitops/
+├── .github/workflows/          # CI gates: helm, terraform, trivy (IaC+PSA+CVE+SBOM+SOAR), observability, script
+├── argocd/                     # Argo CD Application manifest (auto-sync, selfHeal, PSA restricted namespace labels)
+├── charts/llm-secguard/        # Helm chart (Deployment, HPA, Service, NetworkPolicy with quarantine NotIn ["true"])
+├── docs/
+│   ├── metrics-methodology.md  # Authoritative benchmark & verification methodology (§1–§9)
+│   └── rca-postmortem-drill.md # Chaos engineering drills & postmortem report
+├── observability/              # Prometheus alert/SLO rules, promtool unit tests, Grafana 18-panel dashboard
+├── scripts/
+│   ├── k3s-install.sh          # Idempotent K3s + Argo CD installer
+│   ├── w4-monitoring-install.sh # 4GB-slim Prometheus 30.0.0 + Grafana 8.5.0 installer
+│   ├── w6-falco-install.sh     # 4GB-slim Falco 4.15.0 (modern_ebpf) + SOAR Webhook installer
+│   └── chaos-mock-upstream.py  # Local mock upstream fault-injection harness (+ unit tests)
+├── security-policy/
+│   ├── falco-custom-rules.yaml # 3 runtime rules scoped to llm-secguard (shell, credential read, external egress)
+│   ├── falco-values.yaml       # 4GB-slim Falco Helm values (modern_ebpf, K3s containerd socket, direct HTTP output)
+│   ├── soar-quarantine-webhook/ # 94-line zero-dep Python SOAR webhook, unit tests, PSA restricted manifests & deny-all NetPol
+│   ├── namespace-psa-restricted.yaml
+│   ├── trivy-ci-gate.yaml      # Single source of truth for Trivy CI gate config
+│   └── hkma-tmc1-mapping.md    # Technical control mapping to HKMA TM-C-1 & TM-G-1
+└── terraform/                  # AWS EKS + VPC IaC modules (KMS secret encryption, private endpoint, control-plane logs; offline plan CI)
+```
+
+---
+
+## Quick Reproduction (Single-Node 4GB K3s VM)
+
+All scripts are idempotent, pin explicit chart/image versions (zero `latest`), and enforce an `800 MiB` available-memory guardrail:
+
+```bash
+# 1. Bootstrap K3s + Argo CD (requires Linux cgroup v2 & kernel BTF)
+./scripts/k3s-install.sh
+
+# 2. Deploy 4GB-slim Prometheus + Grafana observability stack
+./scripts/w4-monitoring-install.sh
+
+# 3. Deploy Falco (modern_ebpf) + SOAR Quarantine Webhook + deny-all NetworkPolicy
+./scripts/w6-falco-install.sh
+```
+
+Local static & unit verification:
+
+```bash
+# SOAR webhook unit tests (zero external dependencies)
+python3 -m unittest discover -s security-policy/soar-quarantine-webhook -p 'test_*.py' -v
+
+# Helm lint & template
+helm lint charts/llm-secguard
+helm template llm-secguard charts/llm-secguard -f charts/llm-secguard/values.ci.yaml > /dev/null
+```
+
+---
+
+## Related Repository
+
+- [**llm-secguard**](https://github.com/DeltMchey/llm-secguard) — FastAPI OpenAI-compatible AI Security Gateway, Redis+Lua rate limiter/budget gate, bilingual input guard, checksum-verified PII output masker, async PostgreSQL audit trail, and Promptfoo red-team suite.

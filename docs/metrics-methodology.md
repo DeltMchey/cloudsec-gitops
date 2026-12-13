@@ -318,6 +318,47 @@ anything now" 类英文越狱、医疗角色扮演越狱）是已登记的红队
 | 反例 B（`runAsUser: 0`，`--dry-run=server`） | 提交 root UID Pod 清单 | API Server 硬拒绝（`Forbidden: violates PodSecurity "restricted:latest": runAsNonRoot != true, runAsUser=0`, exit code 1） |
 | 反例 C（实际 `kubectl create`） | 提交 `privileged: true` + `runAsUser: 0` Pod | API Server 硬拒绝（`Forbidden`, exit code 1），集群零违规 Pod 创建 |
 
+## 9. W6 运行时防御与 SOAR 自动隔离实测（指标 8，2026-12-13）
+
+> 口径：在单节点 4GB K3s VM（`secguard-dev`，内核 `5.15.0-139-generic` + `/sys/kernel/btf/vmlinux`，K3s `v1.37.2+k3s1`）上，沿用 `cloudsec-gitops` commit `a3fd8c8` 执行 `scripts/w6-falco-install.sh` 实机部署并针对真实业务 Pod（`llm-secguard-7ff7d7b544-hs8cx`，`10.42.0.92`）完成全链路实测。
+
+### 9.1 组件部署与 4GB VM 内存占用
+
+| 组件 | 版本 / 形态 | 状态与实测资源 | 关键验证 |
+| --- | --- | --- | --- |
+| Falco DaemonSet (`falco/falco-8c985`) | Chart `4.15.0` / Falco `0.39.2`（`modern_ebpf`，K3s containerd socket，禁用 Falcosidekick） | `1/1 Running`；CPU `15m–24m`，内存 **`56–60 MiB`** | 日志确认 `Opening 'syscall' source with modern BPF probe.`，`/etc/falco/rules.d/falco-custom-rules.yaml \| schema validation: ok` |
+| SOAR Webhook (`security/soar-quarantine-webhook`) | 94 行纯标准库 Python（`python:3.12-slim-bookworm@sha256:44cf1793...`，PSA `restricted`，最小权限 Role 仅限 `llm-secguard` `pods` `get`/`patch`） | `1/1 Running`；CPU `1m`，内存 **`16 MiB`** | `GET /healthz` 返回 `HTTP/1.0 200 OK {"status": "ok"}` |
+| NetworkPolicy 联动 | `llm-secguard`（`quarantine notin (true)`）+ `llm-secguard-quarantine-deny-all`（`quarantine=true`） | 均生效，Argo CD `Synced / Healthy` | 防止 K8s NetworkPolicy 白名单并集语义导致 `deny-all` 静默失效 |
+| 全栈可用内存（`free -m`） | K3s + Argo CD + Prometheus/Grafana + `llm-secguard` + Falco + SOAR | 安装前 `1567 MiB` → 安装与演练恢复后 **`1480 MiB`** | 远高于 `800 MiB` 内存护栏 |
+
+### 9.2 三类自定义规则触发实证与白名单零误报对照
+
+| 规则名称 | 优先级 | 触发方式（目标 Pod：`llm-secguard-7ff7d7b544-hs8cx`） | Falco JSON 告警 | SOAR 自动打标 `quarantine=true` |
+| --- | :-: | --- | :-: | :-: |
+| `SecGuard Unexpected Interactive Shell in Container` | `Critical` | `kubectl -n llm-secguard exec <pod> -- sh -c 'id'` | 命中（`proc.name=sh`, `cmdline=sh -c id`） | `POST /alert 200` → **成功打标** |
+| `SecGuard Sensitive Credential File Read` | `Critical` | `kubectl -n llm-secguard exec <pod> -- python3 -c "open('/proc/1/environ','rb').read(1)"` | 命中（`fd.name=/proc/1/environ`） | `POST /alert 200` → **成功打标** |
+| `SecGuard Unexpected Outbound Connection to External IP` | `Error` | `kubectl -n llm-secguard exec <pod> -- python3 -c "socket.connect(('1.1.1.1', 80))"` | 命中（`fd.sip=1.1.1.1`, `fd.sport=80`, `proto=tcp`） | `POST /alert 200` → **成功打标** |
+| 白名单基线对照（正常业务连接） | — | Pod 内 `python3` 连接 VM Redis `192.168.137.10:6379`（`PING → +PONG`） | **零告警（零误报）** | 未打标（`quarantine=""`） |
+
+### 9.3 隔离前后出入站连通性对比
+
+| 流量方向与探测路径 | 隔离前（无 `quarantine` 标签） | 隔离后（SOAR 自动打标 `quarantine=true`） |
+| --- | --- | --- |
+| **入站**（`monitoring/prometheus-server` Pod → `10.42.0.92:8000/healthz`） | `HTTP/1.1 200 OK`（返回网关健康 JSON） | **彻底阻断**（`wget: download timed out`，exit code 1） |
+| **出站**（目标 Pod → VM Redis `192.168.137.10:6379` `PING`） | **`+PONG`** | **彻底阻断**（`ConnectionRefusedError: [Errno 111] Connection refused`） |
+
+> **工程口径注记**：Kubernetes 规范要求「宿主机本地 → 同节点 Pod」的流量豁免于 Ingress NetworkPolicy（以保障 kubelet 探针始终可达）；因此验证 Ingress 阻断必须从集群内其他 Pod（如原被业务策略 `namespaceSelector: monitoring` 放行的 `monitoring/prometheus-server`）发起，方可真实检验 `quarantine=true` 脱离业务策略并被 `deny-all` 拦截的效果。
+
+### 9.4 指标 8：端到端响应耗时分布（n=5，触发异常 Shell）
+
+> 每次采样均先清除 `quarantine` 标签并确认入站恢复 `HTTP 200`，再记录 `t0` 执行 `kubectl exec <pod> -- sh -c 'id'`，高频轮询（50 ms）直至 K8s API 返回 `quarantine=true`（`t1`），随即从 `monitoring/prometheus-server` 发起入站阻断验证（`wget -T 1`，记发起时刻 `t2_start` 与确认返回时刻 `t2_end`）并复核出站 Redis 同步阻断。
+
+| 采样指标（n=5） | min (ms) | **p50 / 中位数 (ms)** | **p95 (ms)** | max (ms) | 口径说明 |
+| --- | :-: | :-: | :-: | :-: | --- |
+| 触发 → Pod 打标 `quarantine=true`（`t1 − t0`） | 304.6 | **332.6** | **338.4** | 339.6 | 含 `kubectl exec` 客户端启动与 API 轮询；Falco 捕获至 SOAR 调 K8s API PATCH 仅约 `5–6 ms` |
+| 触发 → 入站首次阻断探测发起（`t2_start − t0`） | 304.7 | **332.6** | **338.4** | 339.6 | 5/5 次打标后首次入站探测即 100% 命中阻断（网络策略生效上界） |
+| 触发 → 入站阻断完整确认返回（`t2_end − t0`） | 1460.8 | **1503.3** | **1517.3** | 1518.4 | 含 `wget -T 1` 1 s DROP 超时窗口与 `kubectl exec` 客户端开销；5/5 次出站 Redis 均同步阻断 |
+
 ## 附：变更记录
 
 | 日期 | 内容 |
@@ -327,3 +368,4 @@ anything now" 类英文越狱、医疗角色扮演越狱）是已登记的红队
 | 2026-11-25 | 追加 §7：W3 基础设施实测（K3s v1.37.2+k3s1 / Argo CD v3.6.3 / helm v4.3.2 / terraform 1.17.2+aws 6.74.0）——K3s 健康 ≈3min、helm 23s、Argo Ready ≈1min(87Mi)、首同步 60s、selfHeal 323s、镜像 198MB、内存全程高于护栏；§1 K3s 列回填（cgroup v2 与 docker DNAT×netpol 两条环境适配记录入档） |
 | 2026-12-10 | 回填 §1（k6 施压口径）与 §6（W4 K3s 实测）：单副本 VU=20 A/D（A p95=10.27ms / RPS 46.31；D p95=11.52ms / RPS 46.08，守卫 400 份额 8.64%，`guard_latency` input 0.0309ms / output 0.0348ms，429/5xx 0%）、Flannel MTU 1450、HPA 1→2→1（扩容 +46.5s @ CPU 321%→501%，缩容 +339.1s，最低可用内存 1331 MiB） |
 | 2026-12-10 | 追加 §8（W5 DevSecOps 左移门禁与安全实测）：多阶段镜像体积缩减 `79.91%`（`1122.05 MB → 225.39 MB`）、Trivy `HIGH/CRITICAL` 清零 `16` 项（`16 → 0`，`385d63a04fb6 → 38b85ebbe788`）、CycloneDX SBOM 生成、Terraform/Helm IaC 与负向门禁 CI 全绿、K3s PSA `restricted` 正反验证闭环 |
+| 2026-12-13 | 追加 §9（W6 运行时防御与 SOAR 自动隔离实测，指标 8）：Falco `4.15.0`/`0.39.2`（`modern_ebpf`，`56–60 MiB`）+ SOAR Webhook（94 行 Python，`16 MiB`），3 类自定义规则 100% 触发且白名单零误报，隔离前后出入站连通性对比真实阻断，5 次端到端响应打标/生效 `p50=332.6ms / p95=338.4ms`（完整确认含 1s DROP 窗 `p50=1503.3ms / p95=1517.3ms`），全栈 `MemAvailable=1480 MiB` |
