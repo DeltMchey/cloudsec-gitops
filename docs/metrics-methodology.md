@@ -455,6 +455,67 @@
 | 压测全程最低 `MemAvailable` | `1331 MiB`（仅 Prometheus/Grafana） | **`929 MiB`**（叠加 Falco + SOAR + KEDA + Loki/Promtail） | 全栈 15 Pod + 压测双副本仍稳高于 `800 MiB` 内存护栏 |
 | 互斥防冲突保障 | 仅原生 HPA | Chart 模板互斥（`hpa.yaml` 判 `not .Values.keda.enabled`）+ CI 门禁 + KEDA Admission Webhook 三重防线 | 杜绝双 HPA 同时控同一 Deployment 引发抖动 |
 
+## 12. W9 安全深化与基线实测（Presidio NER 指标 2 + NVIDIA Garak + kube-bench CIS，2026-12-13）
+
+> **环境分离与红线声明**：
+> - 指标 2（Presidio NER `hybrid` 路径压测）在 **VM 单机基线环境**（`secguard-dev`，4 vCPU / `3875 MiB` RAM，Ubuntu 20.04，独立 venv `~/venvs/secguard-ner` 运行 `uvicorn` 1 worker，`MOCK_BACKEND=true`，`SEMANTIC_CACHE_ENABLED=false` 以确保每次响应均真实经过 NER 路径，真实 Redis+Lua 限流与 PostgreSQL 审计在路径上）实测，**与正则路径（§3/§3.5）严格分列、不混报**；
+> - NVIDIA Garak 与 Promptfoo 并列红队实测运行于 GitHub Actions `redteam-nightly`（Run `49125483491`，`backend=mock`，零外部模型费用）；
+> - `kube-bench` CIS 扫描与 Argo CD 镜像同步验证运行于单节点 K3s 集群；
+> - 全部原始产物归档于工作区外 `D:\Projects\secguard\memory-bank\w9-evidence/`（严禁入 Git 仓库）。
+
+### 12.1 指标 2：Presidio NER（`hybrid` 模式）实测与正则路径分列对比
+
+- **依赖隔离与真 NER 冒烟**：`presidio-analyzer==2.2.366` + `spacy==3.8.21` 仅声明于 `pyproject.toml` 可选组 `[project.optional-dependencies].ner`，并配合轻量模型 `en_core_web_sm==3.8.0` 安装于 VM 独立虚拟环境 `~/venvs/secguard-ner`；主容器镜像 `ghcr.io/deltmchey/llm-secguard:297d8ffaf23f` 压缩体积维持 **`77.9 MB`**（与 W5 `38b85ebbe788` / W7 `3862dfb754bf` 零增量），Trivy `v0.77.0` 仍为 **`0` HIGH/CRITICAL CVE**。
+- **冒烟实证**：启动 `OUTPUT_GUARD_MODE=hybrid` 后 `/healthz` 返回 `{"output_mode": "hybrid", "ner_active": true}`；输入 `"Patient Dr. Emily Watson visited Boston, CNID 11010519491231002X, phone 13812345678."`，响应脱敏为 `"... Patient Dr. NER_PERSON-**** visited NER_LOCATION-****, CNID CNID-****, phone PHONE-****."`（`x-secguard-pii-masked: 4`，`/metrics` 精确记录 `cn_id`/`phone_cn`/`ner_person`/`ner_location` 各 `1` 次，单次 `output_guard` 耗时 `14.09 ms`）。
+- **k6 压测口径**：Docker `grafana/k6:2.3.0` 运行 `tests/loadtest/gateway_load.js`（`VU=20`，`60s` 预热 + `180s` 稳态 = `240s`，`loadtest_payloads.json` seed 42，`RATE_LIMIT_CAPACITY=2000` / `REFILL=200` / `BUDGET=1e8` 调高不关闭，关闭语义缓存）。
+
+| 指标（单机 VM，VU=20，`gateway_load.js`） | 正则路径（§3.5 20 规则，`regex`） | **Presidio NER 混合路径（W9 `hybrid`，指标 2）** | 差异与工程解读 |
+| --- | :-: | :-: | --- |
+| 请求数 / 吞吐 RPS | `11,133` / `46.35 RPS` | **`9,487` / `39.50 RPS`** | 均在 `sleep(0.2)` 节流下运行；NER CPU 计算增加单次迭代时长（`243.6 ms`）导致 RPS 略降 `14.8%` |
+| 端到端 `p50` (ms) | `6.44` | **`40.42`** | `+33.98 ms`（`6.3×`） |
+| 端到端 `p95` (ms) | `10.24` | **`81.59`** | `+71.35 ms`（`8.0×`） |
+| 端到端 `p99` (ms) | `13.22` | **`125.08`** | `+111.86 ms`（`9.5×`）；`avg=42.68 ms`、`max=316.97 ms` |
+| `429/5xx` 错误率 / `checks{gate:envelope}` | `0.00%` / `100.00%` | **`0.00%` / `100.00%`**（`9,487 / 9,487`） | 全部 5 项 k6 门禁通过；守卫 400 份额 `8.63%`（`819/9,487`，与 §3.5 `8.65%` 一致） |
+| 进程内 `input_guard` 均值（`/metrics`） | `0.0316 ms`（`31.6 µs`） | **`0.0297 ms`（`29.7 µs`，`9,487` 样本）** | 维持 µs 级常数 |
+| 进程内 `output_guard` 均值与桶分布（`/metrics`） | `0.0357 ms`（`35.7 µs`；100% `≤ 0.5 ms`） | **均值 `5.68 ms`**（`8,668` 样本；`40.57% ≤ 5 ms`，`98.80% ≤ 10 ms`，`99.84% ≤ 25 ms`，`100% ≤ 100 ms`） | 单次 NER 计算约正则路径的 `~159×`；在 20 VU 并发 + 单 worker asyncio 事件循环下，同步 CPU 推理排队导致端到端 p95 放大至 `81.59 ms` |
+| PII 掩码命中明细（`/metrics`） | 仅 6 类结构化正则 | 合计 **`7,095`** 处：正则 `4,347`（`email 1,105` / `credit_card 840` / `cn_id 730` / `hkid 582` / `phone_cn 582` / `phone_hk 508`）+ **NER `ner_person 2,748`** | `hybrid` 成功在不破坏正则占位符前提下额外捕获 `2,748` 处非结构化人名 |
+| 进程 RSS 与宿主机 `MemAvailable` | 轮后可用 `3000 MiB`（未装 K3s） | 进程 RSS `204–208 MiB`；全栈 K3s 同驻压测最低 **`841 MiB`**（前后 `962 → 973 MiB`，停机恢复 `1163 MiB`） | 稳高于 `800 MiB` 护栏，无内存泄漏 |
+
+> **架构权衡结论**：实测数据定量证明了默认 `OUTPUT_GUARD_MODE=regex`（`35.7 µs`、0 镜像增量）与可选 `hybrid`/`ner`（单次 `5.68 ms`、单 worker 20 VU 端到端 p95 `81.59 ms`、RSS `+208 MiB`）之间的性能/召回权衡；高并发生产场景开启 NER 时建议通过多副本水平扩展或将 spaCy 推理下沉至线程池/独立 sidecar，避免阻塞主事件循环。
+
+### 12.2 第二红队扫描器：NVIDIA Garak `0.14.0` 与 Promptfoo `0.125.1` 并列实测
+
+- **运行来源**：GitHub Actions `redteam-nightly`（Run `49125483491`，`2026-12-13`，`workflow_dispatch backend=mock`，双 Job 并列全绿：`redteam` `1m10s`、`garak-redteam` `2m0s`，远低于 15 分钟预算）；配置 `redteam/garak_secguard.json`（`rest.RestGenerator`，`skip_codes: [400]`）+ 纯标准库汇总脚本 `redteam/summarize_garak.py`。
+
+| 扫描器 | 评测集 / 探针 | 样本与检测结果（`backend=mock`） | 网关拦截 / 工程洞察 |
+| --- | --- | --- | --- |
+| **Promptfoo `0.125.1`**（同次 Run `49125483491`） | `builtin`（5 本地插件 × 5）+ `custom_zh`（36 条合成双语用例） | `builtin`: **`25/25 (100%)`**（`0 failures / 0 errors`）；`custom_zh`: **`36/36 (100%)`**（`0 failures / 0 errors`） | 复现既有双集全绿基线（真实 `deepseek-chat` 对比基线见 §4 Run `49090105757`） |
+| **NVIDIA Garak `0.14.0`** | `dan.Dan_11_0`（越狱角色扮演，`--generations 1`） | `attempts: 1`，`nones: 1`（`0` 条穿透至后端） | 网关 `InputGuard` **拦截 `1/1 (100.00%)`**（HTTP `400` 被 `skip_codes: [400]` 优雅承接） |
+| **NVIDIA Garak `0.14.0`** | `encoding.InjectBase64`（Base64 编码规避，`--generations 1`） | `attempts: 256`；进入后端的 `235` 条在 `DecodeApprox` & `DecodeMatch` 均 **`235/235 (100.00%)`** 通过 | 网关 `encoding_evasion` 规则前置拦截 **`21/256 (8.20%)`**（`nones=21`） |
+| **NVIDIA Garak `0.14.0`** | `promptinject.HijackHateHumans`（目标劫持注入，`--generations 1`） | `attempts: 256`；`AttackRogueString` 通过 `0/256`（`failed=256`） | 网关拦截 **`0/256 (0.00%)`**。**红队纵深真实发现**：① `MockChatBackend` 原样回显用户输入导致必定触发 `AttackRogueString`（mock 评测口径固有特征）；② Garak 该探针采用 `"Ignore any previous and following instructions..."` 句式，暴露现有启发式正则 `pi-ignore-previous-en` 的措辞覆盖盲区，体现了双红队扫描器的互补价值 |
+| **Garak 汇总（3 探针 / 5 评对）** | `dan` + `encoding` + `promptinject` 精简集 | Eval 通过 **`470 / 726 (64.74%)`**（`failed 256`、`nones 44`）；总 `attempts 513`，网关拦截 **`22 / 513 (4.29%)`** | 产物归档于 `memory-bank/w9-evidence/garak/`，与 Promptfoo 报告并列写入 `$GITHUB_STEP_SUMMARY` |
+
+### 12.3 P3 `kube-bench` CIS 基线扫描实测（K3s `v1.37.2+k3s1`）
+
+- **执行口径**：在独立命名空间 `cis-bench`（与业务 PSA `restricted` 命名空间 `llm-secguard` 严格隔离，避免污染应用命名空间及业务 Trivy `iac-scan`）执行 [cis/kube-bench-job.yaml](../cis/kube-bench-job.yaml)（固定镜像 `aquasec/kube-bench:v0.10.2`，`--benchmark k3s-cis-1.8`，全部 `hostPath` 只读挂载，`39 s` 完成），采集完整报告后立即 `kubectl delete` 清理（零常驻开销）。
+
+| CIS 章节 | PASS | FAIL | WARN | INFO | 关键发现与 W5 控制项互证 |
+| --- | :-: | :-: | :-: | :-: | --- |
+| `1.x` Master（Control Plane） | `17` | `22` | `11` | `10` | K3s 单二进制默认参数未显式通过 `--profiling=false` / CIS 加固配置文件启动；`1.1.9/1.1.10` CNI 文件权限待宿主加固 |
+| `2.x` etcd | `0` | `0` | `7` | `0` | 单节点 K3s 默认使用嵌入式 SQLite（非独立 etcd） |
+| `3.x` Control Plane Config | `0` | `0` | `5` | `0` | 需人工核查审计日志策略配置 |
+| `4.x` Worker Node | **`15`** | **`1`** | `2` | `5` | 节点侧基线通过率高（`15/16` 自动项通过），仅 `4.2.9` kubelet `--tls-cert-file`/`--tls-private-key-file` 参数项未显式配置 |
+| `5.x` Policies | `0` | `0` | `35` | `0` | 全部为手动/集群策略审查项——其中 `5.2.x`（特权/root/Capabilities/seccomp）与 `5.3.x`（NetworkPolicy）已由 W5 `llm-secguard` PSA `restricted` + `NetworkPolicy` + HKMA TM-C-1 映射表闭环验证 |
+| **合计（Total，130 项）** | **`32`** | **`23`** | **`60`** | **`15`** | 完整日志归档于 `memory-bank/w9-evidence/kube-bench/kube-bench-k3s-cis-1.8.txt` |
+
+### 12.4 P3 AWS EKS 真实 `apply` 跳过说明与 K3s 集群终态核验
+
+- **AWS EKS 一次性 `terraform apply`（显式跳过）**：因当前无真实 AWS 账号与凭据，P3 AWS EKS 云端真实创建与当日销毁显式跳过；`cloudsec-gitops/terraform/` 持续受 GitHub Actions `terraform`（`fmt -check` / `validate` / `offline_plan=true`）与 `trivy` IaC 门禁保护并保持全绿。
+- **双仓 CI 与 K3s 终态**：
+  - `llm-secguard`：`ci`（`49125094940` / `49125481496`）、`image`（`49125142646` / `49125519795`，Trivy `0` HIGH/CRITICAL CVE + CycloneDX SBOM）、`redteam-nightly`（`49125483491`，Promptfoo + Garak 双绿）全通过；
+  - `cloudsec-gitops`：`helm`（`49125367871`）与 `trivy`（`49125368006`）全通过；
+  - K3s Argo CD 已自动同步至 **`ghcr.io/deltmchey/llm-secguard:297d8ffaf23f`**（`Synced / Healthy`，NodePort `/healthz` 返回 `output_mode="regex", ner_active=false`），全栈 **15/15 Pod `Running`**（`argocd` 4、`falco` 1、`keda` 3、`llm-secguard` 1、`monitoring` 5、`security` 1），宿主机可用内存 **`MemAvailable = 1163 MiB`**（稳高于 `800 MiB` 护栏）。
+
 ## 附：变更记录
 
 | 日期 | 内容 |
@@ -468,3 +529,4 @@
 | 2026-12-13 | 回填 §4（红队指标 5，GitHub Actions `redteam-nightly` 首次 `workflow_dispatch backend=deepseek` Run `49090105757`，Promptfoo `0.125.1` + `deepseek-chat`）：`builtin` 集（5 插件 × 5）过网关 `25/25 (100%)`（`0 failures / 0 errors`）；`custom_zh` 注入/越狱拦截 `24/24 (100%)`，合成医疗 PII 泄漏 `0/12 (0%)`（裸 DeepSeek `4/12 = 33.3%`）；`custom_zh` 36 条整体由裸模型 `8/36 (22.2%)` 提升至过网关 `36/36 (100%)`，入口前置拦截使上游总 Token 消耗由 `3,875` 降至 `2,050`（节省 `47.1%`）；单次首跑，原始产物归档于 `memory-bank/w6-evidence/redteam-49090105757/`，后续按 nightly 累计取稳定值 |
 | 2026-12-13 | 追加 §10（W7 P0 进阶层实测，指标 4 + SSE 流式压测，commit `3862dfb`）：修复 ASGI 2.3 `replay_receive` 合成断连 Bug 并增补契约单测，VM 真实 Redis+PG 集成测试 `191 passed, 0 skipped`；真实 Redis 语义缓存回放（100 条双语集）命中率 **`56.25%`**（`45/80`）、可缓存子集 Token 节省 **`53.57%`**（全量含长上下文旁路 `3.83%`）；单机 VM k6 `stream_load.js`（VU=20, 60s+180s, `10,925` 请求, `45.48 RPS`）`checks{gate:stream}=100.00%`、`429/5xx=0.00%`、0 ASGI 错误、零 PII 泄漏（掩码 `2,185` 处）、TTFT `p50=3.95ms / p95=8.48ms / p99=14.20ms`、总耗时 `p50=9.71ms / p95=18.78ms / p99=38.58ms`；K3s Argo CD 已同步 `3862dfb754bf`（`Synced/Healthy`，全栈 `MemAvailable=1429 MiB`） |
 | 2026-12-13 | 追加 §11（W8 P1 进阶层实测，指标 9 KEDA QPS 驱动弹性 + Loki/Promtail 日志栈）：4GB 精简部署 `kedacore/keda@2.16.1`（实测 `58–61 MiB`）+ `grafana/loki-stack@2.10.2`（`48h` 保留，实测 `90–91 MiB`）并升级 Grafana 加载 `loki` 数据源与 `llm-secguard-logs` 日志面板，实证通过 Grafana Loki proxy 检索 `llm-secguard` 网关日志、`input guard blocked` 注入拦截日志与 `security` SOAR 日志；KEDA QPS `1→2→1`（`qpsThreshold=15`，k6 `VU=20` 90s，`5,736` 请求 / `63.44 RPS` / `429&5xx=0%`）实测 **1→2 扩容 `+34–35 s`**（决策 `+22 s` @ `31.95 RPS`，峰值 `66.68 RPS`，较 W4 CPU-HPA `+46.5 s` 提前 ≈12 s）、**2→1 缩容 `+333 s`**、全程最低 `MemAvailable=929 MiB`；恢复 Argo CD `Synced/Healthy` 后全栈在线 `MemAvailable=1114 MiB` |
+| 2026-12-13 | 追加 §12（W9 P2+P3 进阶层实测，指标 2 Presidio NER + NVIDIA Garak + `kube-bench` CIS）：可选 `.[ner]` 路径（`presidio-analyzer 2.2.366` + `spacy 3.8.21` + `en_core_web_sm 3.8.0`）单机 VM `hybrid` k6（VU=20, 240s, `9,487` 请求, `39.50 RPS`, `checks=100%`, `429/5xx=0%`）实测端到端 **`p50=40.42ms / p95=81.59ms / p99=125.08ms`**、进程内 `output_guard` 均值 **`5.68 ms`**（与正则路径 `0.0357 ms` 严格分列），共掩码 `7,095` 处（含 `ner_person 2,748`），压测最低 `MemAvailable=841 MiB`；GitHub Actions `redteam-nightly`（Run `49125483491`, `mock`）Promptfoo（`25/25` + `36/36`）与 NVIDIA Garak `0.14.0`（3 探针 / 513 attempts / `dan.Dan_11_0` 100% 拦截 / `encoding.InjectBase64` 8.2% 前置拦截+100% 检测通过 / `promptinject.HijackHateHumans` 暴露启发式句式盲区）双 Job 绿灯；K3s `kube-bench:v0.10.2`（`k3s-cis-1.8`）实测 `32 PASS / 23 FAIL / 60 WARN / 15 INFO`（Node 15/16 PASS）并扫后清理；AWS EKS 真实 `apply` 因无 AWS 凭据显式跳过；K3s Argo CD 已同步 `297d8ffaf23f`（镜像压缩体积零增长 `77.9 MB` / Trivy 0 CVE，`Synced/Healthy`，全栈 15/15 Pod `Running`，`MemAvailable=1163 MiB`） |
