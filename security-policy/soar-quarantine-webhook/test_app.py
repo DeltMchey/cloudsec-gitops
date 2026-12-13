@@ -1,4 +1,6 @@
 """Unit tests for the zero-dependency SOAR quarantine webhook."""
+from __future__ import annotations
+
 import io
 import json
 import os
