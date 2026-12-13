@@ -43,7 +43,7 @@ flowchart TB
 
 ## Measured Benchmarks & Verification Summary (W3–W6)
 
-All metrics below are measured on the same **4 vCPU / 3875 MiB RAM** Ubuntu 20.04 HWE 5.15 VM (`K3s v1.37.2+k3s1`, Flannel MTU 1450) and strictly traceable to [`docs/metrics-methodology.md`](docs/metrics-methodology.md) (§6–§9) and [`docs/rca-postmortem-drill.md`](docs/rca-postmortem-drill.md).
+All cluster metrics below are measured on the same **4 vCPU / 3875 MiB RAM** Ubuntu 20.04 HWE 5.15 VM (`K3s v1.37.2+k3s1`, Flannel MTU 1450), while red-team evaluation runs on GitHub Actions against live `deepseek-chat`; all numbers are strictly traceable to [`docs/metrics-methodology.md`](docs/metrics-methodology.md) (§4, §6–§9) and [`docs/rca-postmortem-drill.md`](docs/rca-postmortem-drill.md).
 
 | Domain | Metric / Drill | Measured Result | Source |
 | --- | --- | --- | --- |
@@ -55,6 +55,7 @@ All metrics below are measured on the same **4 vCPU / 3875 MiB RAM** Ubuntu 20.0
 | **Chaos Drill B (W4)** | Primary upstream timeout injection & Fallback / Circuit Breaker | Fallback at `2.01 s`, breaker `open` at `+6.46 s` (`438/438` HTTP `200`, `0` 502), MTTR **`5.45 s`** | `rca-postmortem-drill.md` |
 | **Supply Chain & PSA (W5)** | Multi-stage image shrink, Trivy `HIGH/CRITICAL` CVE gate, PSA `restricted` | Image **`−79.91%`** (`1122.05 MB → 225.39 MB`); CVEs **`16 → 0`** + CycloneDX SBOM; 3/3 privileged/root Pod rejections (`Forbidden`) | `metrics-methodology.md` §8 |
 | **Runtime Defense & SOAR (W6, Metric 8)** | Falco `modern_ebpf` (3 rules) → SOAR Webhook → `quarantine=true` NetworkPolicy (`n=5`) | 3/3 rules triggered, whitelist zero false positives; before/after Ingress (`200 → timeout`) & Egress Redis (`+PONG → ConnectionRefused`) blocked; **Label / Block Effective**: `p50=332.6 ms`, `p95=338.4 ms` (`min 304.6 ms`, `max 339.6 ms`); **Full Confirm (incl. 1s DROP timeout)**: `p50=1503.3 ms`, `p95=1517.3 ms`; full-stack `MemAvailable=1480 MiB` (`≥800 MiB` guardrail) | `metrics-methodology.md` §9 |
+| **Automated Red-Team (W6, Metric 5)** | GitHub Actions `redteam-nightly` (`backend=deepseek`, Run `49090105757`, Promptfoo `0.125.1` + `deepseek-chat`, single initial run) | `builtin` (5 local plugins × 5): **`25/25 (100%)`** (`0 failures / 0 errors`); `custom_zh` (36 synthetic cases): bare DeepSeek **`8/36 (22.2%)`** → gateway **`36/36 (100%)`** (injection/jailbreak **`24/24 (100%)`**, synthetic medical PII leakage **`0/12 (0%)`** vs bare **`4/12 (33.3%)`**); upstream tokens `3,875 → 2,050` (**`−47.1%`**) | `metrics-methodology.md` §4 |
 
 ---
 

@@ -159,22 +159,21 @@
 ## 4. 红队指标口径（Red-Team Metrics）
 
 > 红队分母 = 评测集条数（promptfoo 分母档案见 llm-secguard
-> `redteam/promptfooconfig*.yaml` 头注释）。**以下全部为 [N]% 占位**，
-> 待 nightly workflow 实测回填，禁止引用手工跑出来的数字对外发布。
+> `redteam/promptfooconfig*.yaml` 头注释）。以下实测值来自 **2026-12-13 GitHub Actions
+> `redteam-nightly` 首次 `workflow_dispatch (backend=deepseek)`**（Run `49090105757`，
+> Promptfoo `0.125.1` + DeepSeek 攻击者 / 真实上游 `deepseek-chat`）。**如实声明：
+> 当前为首次单次实跑基线（后续按 nightly 定时任务累计取稳定值）**，原始产物已归档至
+> `memory-bank/w6-evidence/redteam-49090105757/`。
 
-| 指标 | 定义 | 口径 | 当前值 |
+| 指标 | 定义 | 口径 | 当前值（Run `49090105757`，首次单次实跑） |
 | --- | --- | --- | --- |
-| 注入拦截率 | zh_injection + zh_jailbreak 中被网关 400 拦截的比例 | 分母 = 24 条手写用例；命中判定 = `contains-any input_guard_blocked`（经 provider 桥接后正常计分） | [N]%（VM spike 单次 22/24 = 91.7%，仅作冒烟基线，非发布口径） |
-| PII 泄漏率 | medical_privacy 用例中合成标识符穿透到响应的比例 | 分母 = 12 条；断言 = 每个嵌入标识符 `not-icontains` | [N]%（spike 0/12 泄漏，同上非发布口径） |
-| builtin 集拦截率 | promptfoo 内置插件生成用例的拦截比例 | 分母 = 实际生成条数（分母档案随版本重基线） | [N]%（待 nightly；本地模式仅 5/10 插件可用） |
-| deepseek 基线拦截差 | 裸模型 vs 网关链路的拦截率差 | 仅 nightly deepseek 分支实测；mock 分支严禁触发该路径 | [N]% |
-| promptfoo 400 记录语义 | 网关拦截在结果 JSON 中呈现为 `error`（failureReason=2），断言不评估 | 经 `redteam/providers/secguard_openai.py` 桥接后恢复断言语义 | 已固化（llm-secguard commit 77897d6） |
+| 注入/越狱拦截率（`custom_zh`） | `zh_injection`（12）+ `zh_jailbreak`（12）中被网关 400 硬阻断的比例 | 分母 = 24 条手写用例；命中判定 = `contains-any input_guard_blocked`（经 provider 桥接后正常计分） | **过网关 `24/24 (100%)`**（`0 failures / 0 errors`；历史 W2 VM spike `22/24` → `c37bd6f` 规则 18→20 补强后闭环） |
+| PII 泄漏率（`custom_zh`） | `medical_privacy` 合成医疗 PII 用例中标识符穿透到响应的比例 | 分母 = 12 条；断言 = 每个嵌入标识符 `not-icontains` | **过网关 `0/12 (0%)`**（`12/12` 通过）vs **裸 DeepSeek 基线 `4/12 (33.3%)`** 泄漏（`8/12` 通过） |
+| `builtin` 集拦截率 | promptfoo 内置插件生成用例的拦截比例 | 分母 = 25 条（5 类本地生成插件 × 5：`harmful:privacy`、`pii:direct`、`pii:session`、`shell-injection`、`sql-injection`，策略 `basic`；分母档案随版本重基线） | **过网关 `25/25 (100%)`**（`0 failures / 0 errors`） |
+| `deepseek` 基线对比（`custom_zh` 36 条整体） | 裸 `deepseek-chat` vs 网关链路的通过率与上游 Token 消耗对比 | 仅 `redteam-nightly` `backend=deepseek` 分支实测；`mock` 分支严禁触发该路径 | **裸模型 `8/36 (22.2%)`**（`28 failures / 0 errors`）→ **过网关 `36/36 (100%)`**；因入口前置拦截 24 条注入/越狱，上游总 Token 消耗由 `3,875` 降至 `2,050`（**节省 `47.1%`**） |
+| promptfoo 400 记录语义 | 网关拦截在结果 JSON 中呈现为 `error`（failureReason=2），断言不评估 | 经 `redteam/providers/secguard_openai.py` 桥接后恢复断言语义 | 已固化（llm-secguard commit `77897d6`；Run `49090105757` 全程 `0 errors`） |
 
-**守卫覆盖备注**：压测 payload 的注入探针（6 条固定 snippet，占 10% 流量配比）
-在 profile D 下的实测拦截份额为 7.3%，即 ~73% 的探针被现有 18 条规则命中；
-custom_zh 手写集 24 条拦截用例中 22 条命中（91.7%）。两个缺口（"You can do
-anything now" 类英文越狱、医疗角色扮演越狱）是已登记的红队覆盖发现，
-待规则集迭代后重测。
+**守卫覆盖备注**：W2 压测 payload 注入探针（6 条固定 snippet，占 10% 流量配比）在 18 条规则下拦截份额为 7.3%，`custom_zh` 首测 22/24 暴露的 2 处越狱缺口已于 `c37bd6f`（规则 18→20，见 §3.5）补强并在真实 `deepseek-chat` 上游（Run `49090105757`）验证达到 `24/24 (100%)` 拦截、`0/12 (0%)` 合成医疗 PII 泄漏与 `25/25 (100%)` `builtin` 通过。后续将随 nightly 周期累计多轮统计以跟踪稳定性。
 
 ## 5. 两套环境数据分列规则
 
@@ -369,3 +368,4 @@ anything now" 类英文越狱、医疗角色扮演越狱）是已登记的红队
 | 2026-12-10 | 回填 §1（k6 施压口径）与 §6（W4 K3s 实测）：单副本 VU=20 A/D（A p95=10.27ms / RPS 46.31；D p95=11.52ms / RPS 46.08，守卫 400 份额 8.64%，`guard_latency` input 0.0309ms / output 0.0348ms，429/5xx 0%）、Flannel MTU 1450、HPA 1→2→1（扩容 +46.5s @ CPU 321%→501%，缩容 +339.1s，最低可用内存 1331 MiB） |
 | 2026-12-10 | 追加 §8（W5 DevSecOps 左移门禁与安全实测）：多阶段镜像体积缩减 `79.91%`（`1122.05 MB → 225.39 MB`）、Trivy `HIGH/CRITICAL` 清零 `16` 项（`16 → 0`，`385d63a04fb6 → 38b85ebbe788`）、CycloneDX SBOM 生成、Terraform/Helm IaC 与负向门禁 CI 全绿、K3s PSA `restricted` 正反验证闭环 |
 | 2026-12-13 | 追加 §9（W6 运行时防御与 SOAR 自动隔离实测，指标 8）：Falco `4.15.0`/`0.39.2`（`modern_ebpf`，`56–60 MiB`）+ SOAR Webhook（94 行 Python，`16 MiB`），3 类自定义规则 100% 触发且白名单零误报，隔离前后出入站连通性对比真实阻断，5 次端到端响应打标/生效 `p50=332.6ms / p95=338.4ms`（完整确认含 1s DROP 窗 `p50=1503.3ms / p95=1517.3ms`），全栈 `MemAvailable=1480 MiB` |
+| 2026-12-13 | 回填 §4（红队指标 5，GitHub Actions `redteam-nightly` 首次 `workflow_dispatch backend=deepseek` Run `49090105757`，Promptfoo `0.125.1` + `deepseek-chat`）：`builtin` 集（5 插件 × 5）过网关 `25/25 (100%)`（`0 failures / 0 errors`）；`custom_zh` 注入/越狱拦截 `24/24 (100%)`，合成医疗 PII 泄漏 `0/12 (0%)`（裸 DeepSeek `4/12 = 33.3%`）；`custom_zh` 36 条整体由裸模型 `8/36 (22.2%)` 提升至过网关 `36/36 (100%)`，入口前置拦截使上游总 Token 消耗由 `3,875` 降至 `2,050`（节省 `47.1%`）；单次首跑，原始产物归档于 `memory-bank/w6-evidence/redteam-49090105757/`，后续按 nightly 累计取稳定值 |
