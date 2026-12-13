@@ -10,6 +10,13 @@ spec:
   podSelector:
     matchLabels:
       {{- include "llm-secguard.selectorLabels" . | nindent 6 }}
+    # Exclude quarantined pods so the deny-all quarantine NetworkPolicy takes
+    # full effect instead of being unioned with normal allow rules.
+    matchExpressions:
+      - key: quarantine
+        operator: NotIn
+        values:
+          - "true"
   policyTypes:
     - Ingress
     - Egress

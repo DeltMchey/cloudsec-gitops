@@ -1,0 +1,51 @@
+# Slim Falco Helm values for the 4GB RAM K3s VM (ADR-004).
+# Uses modern_ebpf (kernel BTF at /sys/kernel/btf/vmlinux) and posts JSON alerts
+# directly to the in-cluster SOAR quarantine webhook without Falcosidekick.
+
+tty: true
+
+driver:
+  enabled: true
+  kind: modern_ebpf
+
+collectors:
+  enabled: true
+  docker:
+    enabled: false
+  crio:
+    enabled: false
+  containerd:
+    enabled: true
+    # K3s exposes containerd at /run/k3s/containerd/containerd.sock instead of /run/containerd.
+    socket: /run/k3s/containerd/containerd.sock
+
+falco:
+  json_output: true
+  json_include_output_property: true
+  json_include_tags_property: true
+  http_output:
+    enabled: true
+    url: "http://soar-quarantine-webhook.security.svc.cluster.local:8080/alert"
+    insecure: false
+  syscall_event_drops:
+    actions:
+      - log
+
+# Disable Falcosidekick and background artifact follower to stay inside the 4GB VM budget.
+falcosidekick:
+  enabled: false
+
+falcoctl:
+  artifact:
+    install:
+      enabled: true
+    follow:
+      enabled: false
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi

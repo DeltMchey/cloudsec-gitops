@@ -75,6 +75,55 @@ jobs:
             --misconfig-scanners kubernetes \
             security-policy/namespace-psa-restricted.yaml
 
+      - name: Scan SOAR quarantine webhook manifests (HIGH,CRITICAL blocking)
+        run: |
+          trivy config \
+            --config security-policy/trivy-ci-gate.yaml \
+            --misconfig-scanners kubernetes \
+            security-policy/soar-quarantine-webhook/manifests.yaml
+
+  soar-webhook-gate:
+    name: SOAR webhook unit tests & Falco policy syntax
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Assert SOAR webhook app.py is within 100 lines
+        run: |
+          lines="$(wc -l < security-policy/soar-quarantine-webhook/app.py)"
+          echo "app.py line count: ${lines}"
+          if [ "$lines" -gt 100 ]; then
+            echo "ERROR: app.py exceeds the 100-line ceiling (${lines} > 100)" >&2
+            exit 1
+          fi
+
+      - name: Run SOAR webhook unit tests
+        run: |
+          python3 -B -m unittest discover \
+            -s security-policy/soar-quarantine-webhook \
+            -p "test_*.py" \
+            -v
+
+      - name: Validate Falco rules and values YAML syntax
+        run: |
+          python3 - <<'PY'
+          import yaml
+          from pathlib import Path
+
+          rules = yaml.safe_load(Path("security-policy/falco-custom-rules.yaml").read_text(encoding="utf-8"))
+          assert isinstance(rules, list) and len(rules) >= 3, "falco-custom-rules.yaml must be a non-empty list"
+          rule_names = [item["rule"] for item in rules if isinstance(item, dict) and "rule" in item]
+          assert len(rule_names) == 3, f"expected 3 custom Falco rules, got {len(rule_names)}"
+
+          vals = yaml.safe_load(Path("security-policy/falco-values.yaml").read_text(encoding="utf-8"))
+          assert vals["driver"]["kind"] == "modern_ebpf"
+          assert vals["falco"]["json_output"] is True
+          assert vals["falco"]["http_output"]["enabled"] is True
+          assert vals["falcosidekick"]["enabled"] is False
+          print("Validated Falco rules:", rule_names)
+          PY
+
   psa-negative-gate:
     name: Negative gate (non-compliant Pod must fail closed)
     runs-on: ubuntu-latest

@@ -1,0 +1,65 @@
+# Custom Falco runtime threat detection rules scoped to the llm-secguard namespace.
+# Loaded via Helm --set-file customRules.falco-custom-rules\.yaml=...
+# Output templates explicitly emit k8s.ns.name, k8s.pod.name, container.id, and
+# proc.cmdline so Falco JSON alerts populate output_fields for SOAR quarantine.
+
+- list: secguard_shell_binaries
+  items: [bash, sh, dash, ash, zsh]
+
+- list: secguard_allowed_outbound_cidrs
+  items:
+    - 10.42.0.0/16        # K3s default Pod CIDR
+    - 10.43.0.0/16        # K3s default Service CIDR
+    - 127.0.0.0/8         # Loopback
+    - 169.254.0.0/16      # Link-local
+    - 192.168.137.10/32   # VM private host (Redis/PostgreSQL)
+
+- macro: in_secguard_container
+  condition: >
+    container and container.id != host and k8s.ns.name = llm-secguard
+
+- rule: SecGuard Unexpected Interactive Shell in Container
+  desc: >
+    Detect interactive shell execution (bash/sh/dash/ash/zsh) inside an
+    llm-secguard application container.
+  condition: >
+    evt.type = execve and evt.dir = < and in_secguard_container
+    and proc.name in (secguard_shell_binaries)
+  output: >
+    Unexpected shell spawned in llm-secguard container
+    (ns=%k8s.ns.name pod=%k8s.pod.name container=%container.id
+    proc=%proc.name parent=%proc.pname cmdline=%proc.cmdline)
+  priority: CRITICAL
+  tags: [secguard, runtime, shell, mitre_execution]
+
+- rule: SecGuard Sensitive Credential File Read
+  desc: >
+    Detect reads of /etc/shadow or /proc/*/environ inside an llm-secguard
+    container, which may indicate credential or secret harvesting.
+  condition: >
+    evt.type in (open, openat, openat2) and evt.dir = <
+    and evt.is_open_read = true and in_secguard_container
+    and (fd.name = /etc/shadow
+         or (fd.name startswith /proc/ and fd.name endswith /environ))
+  output: >
+    Sensitive credential file read in llm-secguard container
+    (ns=%k8s.ns.name pod=%k8s.pod.name container=%container.id
+    proc=%proc.name cmdline=%proc.cmdline file=%fd.name)
+  priority: CRITICAL
+  tags: [secguard, runtime, credential_access, mitre_credential_access]
+
+- rule: SecGuard Unexpected Outbound Connection to External IP
+  desc: >
+    Detect outbound IPv4 TCP/UDP connections from an llm-secguard container to
+    an IP outside cluster Pod/Service CIDRs, loopback, and the VM host address.
+  condition: >
+    evt.type = connect and evt.dir = < and in_secguard_container
+    and fd.type = ipv4 and fd.l4proto in (tcp, udp)
+    and fd.sip != 0.0.0.0
+    and not (fd.snet in (secguard_allowed_outbound_cidrs))
+  output: >
+    Unexpected outbound connection from llm-secguard container
+    (ns=%k8s.ns.name pod=%k8s.pod.name container=%container.id
+    proc=%proc.name cmdline=%proc.cmdline dst=%fd.sip:%fd.sport proto=%fd.l4proto)
+  priority: ERROR
+  tags: [secguard, runtime, network, mitre_exfiltration]
