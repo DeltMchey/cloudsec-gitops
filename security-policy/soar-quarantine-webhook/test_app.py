@@ -159,11 +159,9 @@ class PatchPodQuarantineTest(unittest.TestCase):
                 captured["body"] = json.loads(req.data.decode("utf-8"))
                 return DummyResp()
 
-            with (
-                mock.patch.object(app, "SA_TOKEN_PATH", token_path),
-                mock.patch("ssl.create_default_context", return_value=object()),
-                mock.patch("urllib.request.urlopen", side_effect=fake_urlopen),
-            ):
+            with mock.patch.object(app, "SA_TOKEN_PATH", token_path), \
+                    mock.patch("ssl.create_default_context", return_value=object()), \
+                    mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
                 res = app.patch_pod_quarantine("llm-secguard", "pod-1")
 
             self.assertEqual(res, "http_200")
@@ -176,11 +174,9 @@ class PatchPodQuarantineTest(unittest.TestCase):
             err_404 = urllib.error.HTTPError(
                 captured["url"], 404, "Not Found", {}, io.BytesIO(b"{}")
             )
-            with (
-                mock.patch.object(app, "SA_TOKEN_PATH", token_path),
-                mock.patch("ssl.create_default_context", return_value=object()),
-                mock.patch("urllib.request.urlopen", side_effect=err_404),
-            ):
+            with mock.patch.object(app, "SA_TOKEN_PATH", token_path), \
+                    mock.patch("ssl.create_default_context", return_value=object()), \
+                    mock.patch("urllib.request.urlopen", side_effect=err_404):
                 self.assertEqual(app.patch_pod_quarantine("llm-secguard", "gone-pod"), "pod_not_found")
         finally:
             os.remove(token_path)
