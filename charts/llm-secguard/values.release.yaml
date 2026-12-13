@@ -2,9 +2,9 @@
 # commit SHA; set that exact SHA here during the execution batch. Empty/latest
 # tags are rejected by the chart's render gate, never replaced with latest.
 image:
-  # Updated at W7 execution 2026-12-13: SSE streaming + incremental PII masking
-  # + Redis semantic cache (llm-secguard@0b4db97a9a82, Trivy 0 HIGH/CRITICAL CVE).
-  tag: "0b4db97a9a82"
+  # Updated at W7 execution 2026-12-13: SSE streaming (ASGI 2.3 replay_receive fix)
+  # + incremental PII masking + Redis semantic cache (llm-secguard@3862dfb754bf, Trivy 0 HIGH/CRITICAL CVE).
+  tag: "3862dfb754bf"
 
 existingSecret:
   name: llm-secguard-runtime
