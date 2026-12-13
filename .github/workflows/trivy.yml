@@ -33,6 +33,11 @@ env:
 
 jobs:
   iac-scan:
+    # Scope: application workloads and infrastructure (terraform/, rendered
+    # charts/llm-secguard/, PSA Namespace, SOAR webhook). `cis/kube-bench-job.yaml`
+    # is intentionally excluded from workload IaC blocking because host-level
+    # CIS auditing inherently requires `hostPID: true` and read-only `hostPath`
+    # mounts in its isolated `cis-bench` namespace (see comments in that manifest).
     name: IaC scan (Terraform & rendered Helm K8s)
     runs-on: ubuntu-latest
     timeout-minutes: 15

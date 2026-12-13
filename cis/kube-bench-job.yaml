@@ -1,0 +1,132 @@
+# CIS Kubernetes Benchmark auditing Job powered by Aqua kube-bench (W9 P3).
+#
+# Privilege boundary & isolation rationale:
+#   - kube-bench audits host-level control-plane and kubelet configuration
+#     files, file permissions, and process flags (/proc). By design this
+#     requires `hostPID: true`, UID 0 read access, and read-only `hostPath`
+#     mounts of K3s/systemd directories.
+#   - To avoid polluting the application's PodSecurity `restricted` namespace
+#     (`llm-secguard`), this Job is isolated into its own dedicated `cis-bench`
+#     namespace with `pod-security.kubernetes.io/enforce: privileged`.
+#   - Every `hostPath` mount is strictly `readOnly: true` and the container
+#     enforces `readOnlyRootFilesystem: true` and `allowPrivilegeEscalation: false`.
+#   - This directory (`cis/`) is intentionally outside `.github/workflows/trivy.yml`
+#     application `iac-scan` scope so CIS host-audit requirements do not falsely
+#     block workload IaC gates; all workload manifests remain strictly gated.
+#
+# Usage on K3s single-node VM:
+#   kubectl apply -f cis/kube-bench-job.yaml
+#   kubectl -n cis-bench wait --for=condition=complete job/kube-bench --timeout=120s
+#   kubectl -n cis-bench logs job/kube-bench
+#
+# Note: For upstream kubeadm/EKS clusters, override args with
+# `--benchmark cis-1.8` (or `eks-1.5.0`) instead of `k3s-cis-1.8`.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cis-bench
+  labels:
+    app.kubernetes.io/part-of: cloudsec-gitops
+    # Dedicated host-auditing namespace; workload namespace `llm-secguard` stays
+    # strictly enforced at PodSecurity `restricted`.
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: baseline
+    pod-security.kubernetes.io/audit-version: latest
+    pod-security.kubernetes.io/warn: baseline
+    pod-security.kubernetes.io/warn-version: latest
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kube-bench
+  namespace: cis-bench
+  labels:
+    app.kubernetes.io/name: kube-bench
+    app.kubernetes.io/component: cis-benchmark
+    app.kubernetes.io/part-of: cloudsec-gitops
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kube-bench
+        app.kubernetes.io/component: cis-benchmark
+    spec:
+      hostPID: true
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      containers:
+        - name: kube-bench
+          # Pinned immutable release tag (never :latest).
+          image: aquasec/kube-bench:v0.10.2
+          imagePullPolicy: IfNotPresent
+          command: ["kube-bench"]
+          args:
+            - "run"
+            - "--benchmark"
+            - "k3s-cis-1.8"
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: var-lib-rancher
+              mountPath: /var/lib/rancher
+              readOnly: true
+            - name: etc-rancher
+              mountPath: /etc/rancher
+              readOnly: true
+            - name: etc-systemd
+              mountPath: /etc/systemd
+              readOnly: true
+            - name: lib-systemd
+              mountPath: /lib/systemd
+              readOnly: true
+            - name: var-log
+              mountPath: /var/log
+              readOnly: true
+            - name: etc-passwd
+              mountPath: /etc/passwd
+              readOnly: true
+            - name: etc-group
+              mountPath: /etc/group
+              readOnly: true
+      volumes:
+        - name: var-lib-rancher
+          hostPath:
+            path: /var/lib/rancher
+            type: DirectoryOrCreate
+        - name: etc-rancher
+          hostPath:
+            path: /etc/rancher
+            type: DirectoryOrCreate
+        - name: etc-systemd
+          hostPath:
+            path: /etc/systemd
+            type: Directory
+        - name: lib-systemd
+          hostPath:
+            path: /lib/systemd
+            type: Directory
+        - name: var-log
+          hostPath:
+            path: /var/log
+            type: Directory
+        - name: etc-passwd
+          hostPath:
+            path: /etc/passwd
+            type: File
+        - name: etc-group
+          hostPath:
+            path: /etc/group
+            type: File

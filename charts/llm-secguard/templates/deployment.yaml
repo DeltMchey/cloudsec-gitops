@@ -95,6 +95,14 @@ spec:
               value: {{ .Values.config.outputPiiTypes | quote }}
             - name: OUTPUT_PII_WHITELIST
               value: {{ .Values.config.outputPiiWhitelist | quote }}
+            - name: OUTPUT_GUARD_MODE
+              value: {{ .Values.config.outputGuardMode | quote }}
+            - name: OUTPUT_NER_ENTITIES
+              value: {{ .Values.config.outputNerEntities | quote }}
+            - name: OUTPUT_NER_SCORE_THRESHOLD
+              value: {{ .Values.config.outputNerScoreThreshold | quote }}
+            - name: OUTPUT_NER_LANGUAGE
+              value: {{ .Values.config.outputNerLanguage | quote }}
             - name: RATE_LIMIT_ENABLED
               value: {{ .Values.config.rateLimitEnabled | quote }}
             - name: RATE_LIMIT_CAPACITY
