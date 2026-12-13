@@ -69,8 +69,12 @@ jobs:
           for values_path in (
               Path("observability/prometheus-values.yaml"),
               Path("observability/grafana-values.yaml"),
+              Path("observability/loki-stack-values.yaml"),
+              Path("observability/keda-values.yaml"),
           ):
-              data = yaml.safe_load(values_path.read_text(encoding="utf-8"))
+              raw = values_path.read_bytes()
+              assert b"\r" not in raw, f"CR found in {values_path}"
+              data = yaml.safe_load(raw.decode("utf-8"))
               assert isinstance(data, dict) and data, f"invalid YAML mapping: {values_path}"
 
           rules_path = Path("observability/rules/llm-secguard-rules.yaml")
@@ -123,22 +127,36 @@ jobs:
           dashboards = sorted(Path("observability/grafana-dashboards").glob("*.json"))
           assert dashboards, "no dashboard JSON files found"
           for dash_path in dashboards:
-              dash = json.loads(dash_path.read_text(encoding="utf-8"))
+              raw_dash = dash_path.read_bytes()
+              assert b"\r" not in raw_dash, f"CR found in {dash_path}"
+              dash = json.loads(raw_dash.decode("utf-8"))
               assert dash.get("title"), f"missing title in {dash_path}"
               panels = dash.get("panels")
               assert isinstance(panels, list) and panels, f"missing panels in {dash_path}"
-              expr_count = 0
+              promql_count = 0
+              logql_count = 0
               for panel in panels:
+                  panel_ds = (panel.get("datasource") or {}).get("type", "prometheus")
                   for target in panel.get("targets", []):
                       expr = target.get("expr", "")
                       assert expr, f"empty expr in {dash_path} panel {panel.get('id')}"
-                      expr_count += 1
-                      for metric in re.findall(r"llm_gateway[:_][a-zA-Z0-9_:]+", expr):
-                          assert metric in allowed_llm_names, (
-                              f"unknown llm_gateway metric/rule {metric!r} in {dash_path} panel {panel.get('id')}"
+                      ds_type = (target.get("datasource") or {}).get("type", panel_ds)
+                      if ds_type == "loki":
+                          assert "{" in expr and "}" in expr, (
+                              f"invalid LogQL stream selector in {dash_path} panel {panel.get('id')}: {expr!r}"
                           )
-              assert expr_count > 0, f"no PromQL targets found in {dash_path}"
-              print(f"Validated {dash_path}: {len(panels)} panels, {expr_count} PromQL expressions")
+                          logql_count += 1
+                      else:
+                          promql_count += 1
+                          for metric in re.findall(r"llm_gateway[:_][a-zA-Z0-9_:]+", expr):
+                              assert metric in allowed_llm_names, (
+                                  f"unknown llm_gateway metric/rule {metric!r} in {dash_path} panel {panel.get('id')}"
+                              )
+              assert (promql_count + logql_count) > 0, f"no query targets found in {dash_path}"
+              print(
+                  f"Validated {dash_path}: {len(panels)} panels, "
+                  f"{promql_count} PromQL / {logql_count} LogQL expressions"
+              )
           PY
 
   chaos-mock-tests:

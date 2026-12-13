@@ -53,6 +53,19 @@ autoscaling:
   maxReplicas: 2
   targetCPUUtilizationPercentage: 70
 
+keda:
+  # Mutually exclusive with built-in CPU-HPA (autoscaling): when keda.enabled
+  # is true, templates/hpa.yaml is suppressed and templates/keda-so.yaml renders
+  # a keda.sh/v1alpha1 ScaledObject driven by gateway QPS from Prometheus.
+  enabled: false
+  minReplicaCount: 1
+  maxReplicaCount: 2
+  pollingInterval: 15
+  cooldownPeriod: 60
+  qpsThreshold: "15"
+  prometheusAddress: "http://prometheus-server.monitoring.svc.cluster.local:80"
+  query: 'sum(rate(llm_gateway_request_latency_seconds_count{route="/v1/chat/completions"}[1m]))'
+
 pdb:
   enabled: true
   minAvailable: 1

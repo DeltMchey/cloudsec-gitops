@@ -1,0 +1,70 @@
+# 4GB VM slim Loki + Promtail values for W8 (ADR-004).
+# Chart: grafana/loki-stack (pinned in scripts/w8-keda-loki-install.sh).
+# Memory budget (limits): Loki 192Mi + Promtail 96Mi = 288Mi total.
+# Trade-off: ephemeral emptyDir storage + 48h retention to keep single-node K3s
+# well above the 800 MiB MemAvailable guardrail.
+
+loki:
+  enabled: true
+  replicas: 1
+  persistence:
+    enabled: false
+  service:
+    type: ClusterIP
+    port: 3100
+  resources:
+    requests:
+      cpu: 25m
+      memory: 96Mi
+    limits:
+      cpu: 200m
+      memory: 192Mi
+  config:
+    # Enforce 48h retention via compactor (boltdb-shipper) and keep legacy
+    # table_manager retention disabled to avoid Loki startup conflicts.
+    table_manager:
+      retention_deletes_enabled: false
+      retention_period: 0s
+    limits_config:
+      retention_period: 48h
+      reject_old_samples: true
+      reject_old_samples_max_age: 48h
+      ingestion_rate_mb: 4
+      ingestion_burst_size_mb: 6
+    compactor:
+      working_directory: /data/loki/compactor
+      shared_store: filesystem
+      compaction_interval: 10m
+      retention_enabled: true
+      retention_delete_delay: 2h
+      retention_delete_worker_count: 2
+
+promtail:
+  enabled: true
+  # Default loki-stack Promtail scrape config discovers Kubernetes pod logs
+  # across all namespaces (including llm-secguard and security) with namespace,
+  # pod, container, and app labels, and pushes to http://loki:3100/loki/api/v1/push.
+  resources:
+    requests:
+      cpu: 15m
+      memory: 48Mi
+    limits:
+      cpu: 100m
+      memory: 96Mi
+
+# Disable all bundled components not needed on the 4GB VM (Prometheus & Grafana
+# are already managed separately by scripts/w4-monitoring-install.sh).
+fluent-bit:
+  enabled: false
+
+grafana:
+  enabled: false
+
+prometheus:
+  enabled: false
+
+filebeat:
+  enabled: false
+
+logstash:
+  enabled: false

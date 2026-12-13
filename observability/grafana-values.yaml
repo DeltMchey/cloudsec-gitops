@@ -36,6 +36,13 @@ datasources:
         url: http://prometheus-server.monitoring.svc.cluster.local:80
         isDefault: true
         editable: false
+      - name: Loki
+        uid: loki
+        type: loki
+        access: proxy
+        url: http://loki.monitoring.svc.cluster.local:3100
+        isDefault: false
+        editable: false
 
 dashboardProviders:
   dashboardproviders.yaml:
@@ -50,7 +57,7 @@ dashboardProviders:
         options:
           path: /var/lib/grafana/dashboards/default
 
-# Created/updated idempotently by scripts/w4-monitoring-install.sh from
-# observability/grafana-dashboards/llm-secguard-overview.json.
+# Created/updated idempotently by scripts/w4-monitoring-install.sh (metrics) and
+# scripts/w8-keda-loki-install.sh (metrics + logs) from observability/grafana-dashboards/.
 dashboardsConfigMaps:
   default: llm-secguard-grafana-dashboards

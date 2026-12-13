@@ -71,6 +71,30 @@ jobs:
             assert_present "key: ${key}"
           done
 
+      - name: Assert KEDA ScaledObject replaces CPU-HPA when enabled
+        run: |
+          helm template llm-secguard charts/llm-secguard \
+            --namespace llm-secguard \
+            -f charts/llm-secguard/values.ci.yaml \
+            --set keda.enabled=true > rendered-keda.yaml
+
+          grep -Eq '^apiVersion: keda\.sh/v1alpha1$' rendered-keda.yaml || {
+            echo "missing apiVersion: keda.sh/v1alpha1 in KEDA render" >&2
+            exit 1
+          }
+          grep -Eq '^kind: ScaledObject$' rendered-keda.yaml || {
+            echo "missing kind: ScaledObject in KEDA render" >&2
+            exit 1
+          }
+          grep -Eq 'type: prometheus' rendered-keda.yaml || {
+            echo "missing prometheus trigger in KEDA render" >&2
+            exit 1
+          }
+          if grep -Eq '^kind: HorizontalPodAutoscaler$' rendered-keda.yaml; then
+            echo "CPU HorizontalPodAutoscaler must not render when keda.enabled=true" >&2
+            exit 1
+          fi
+
       - name: Assert empty release tag fails closed
         # The empty-tag property is asserted with an explicit override so this
         # gate stays valid after the release values file is backfilled with the

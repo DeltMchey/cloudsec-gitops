@@ -1,0 +1,44 @@
+# 4GB VM slim KEDA values for W8 (ADR-004 / ADR-007).
+# Chart: kedacore/keda (pinned in scripts/w8-keda-loki-install.sh).
+# Single-replica operator + metrics-apiserver + admission webhooks with total
+# memory limits capped at 192Mi (80Mi + 64Mi + 48Mi) and requests at 104Mi.
+
+operator:
+  replicaCount: 1
+
+metricsServer:
+  replicaCount: 1
+
+webhooks:
+  replicaCount: 1
+
+resources:
+  operator:
+    requests:
+      cpu: 20m
+      memory: 48Mi
+    limits:
+      cpu: 150m
+      memory: 80Mi
+  metricServer:
+    requests:
+      cpu: 15m
+      memory: 32Mi
+    limits:
+      cpu: 100m
+      memory: 64Mi
+  webhooks:
+    requests:
+      cpu: 10m
+      memory: 24Mi
+    limits:
+      cpu: 100m
+      memory: 48Mi
+
+prometheus:
+  metricServer:
+    enabled: false
+  operator:
+    enabled: false
+  webhooks:
+    enabled: false
