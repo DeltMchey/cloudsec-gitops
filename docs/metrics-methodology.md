@@ -358,6 +358,53 @@
 | 触发 → 入站首次阻断探测发起（`t2_start − t0`） | 304.7 | **332.6** | **338.4** | 339.6 | 5/5 次打标后首次入站探测即 100% 命中阻断（网络策略生效上界） |
 | 触发 → 入站阻断完整确认返回（`t2_end − t0`） | 1460.8 | **1503.3** | **1517.3** | 1518.4 | 含 `wget -T 1` 1 s DROP 超时窗口与 `kubectl exec` 客户端开销；5/5 次出站 Redis 均同步阻断 |
 
+## 10. W7 SSE 流式压测与 Redis 语义缓存实测（指标 4，2026-12-13）
+
+> **环境分离口径**：本节 SSE 流式压测与 Redis 语义缓存回放均在 **VM 单机基线环境**（`secguard-dev`，4 vCPU / `3875 MiB` RAM，Ubuntu 20.04，`uvicorn` 1 worker 监听 `127.0.0.1:8000`，`MOCK_BACKEND=true`，连接真实容器化 `secguard-redis` 与 `secguard-postgres`，`llm-secguard` commit `3862dfb`）实测；K3s 集群同步与全栈资源健康状态单列于 §10.4，不与单机吞吐/延迟数字混报。
+
+### 10.1 工程验证与 ASGI 2.3 流式断连根因修复
+
+- **根因**：`RateLimitMiddleware` 缓存请求体后的 `replay_receive()` 在消费完缓冲帧后直接返回 `{"type": "http.disconnect"}`。在 Uvicorn（ASGI `spec_version=2.3`）下，Starlette `StreamingResponse` 并发运行 `listen_for_disconnect(receive)` 与 `stream_response(send)`，该合成断连事件提前取消流式响应任务，导致响应缺少 `more_body=False` 结束帧并触发 Uvicorn `ERROR: ASGI callable returned without completing response.`（k6 客户端报 `unexpected EOF`）。
+- **修复与回归测试**（`llm-secguard` commit `3862dfb`，CI `ci` `49110211479` & `image` `49110264020` 全绿）：缓冲帧耗尽且未真实断连时委派给真实 `await receive()`；在 `tests/test_stream.py` 新增严格 ASGI 2.3 契约回归测试 `test_sse_stream_asgi_contract_completes_with_more_body_false`（显式断言流式 MISS/HIT 路径最终 `http.response.body` 帧 `more_body=False`）。
+- **VM 全量集成测试**（连接真实 `secguard-redis` 与 `secguard-postgres`）：**`191 passed, 0 skipped`**（`1.61 s`，归档于 `memory-bank/w7-evidence/w7_vm_pytest.log`）。
+
+### 10.2 指标 4：Redis 语义缓存固定回放集实测（真实 Redis）
+
+- **回放脚本与配置**：`tests/loadtest/semantic_cache_replay.py --mode http --gateway-url http://127.0.0.1:8000`（回放前清空 `secguard:semcache:*` 测试键；`SEMANTIC_CACHE_ENABLED=true`、`THRESHOLD=0.85`、`TTL=300s`、`MAX_ENTRIES=200`、`MAX_CHARS=4000`、`MAX_TEMPERATURE=0.3`、`BYPASS_TENANTS=clinical-sensitive`；无重型 ML 依赖，采用轻量双语 n-gram 本地向量嵌入）。
+- **100 条固定双语回放集构成**：`80` 条可缓存请求（`16` 条基线首问 + `48` 条同义改写 + `16` 条一次性独立提问）+ `20` 条旁路请求（`10` 条敏感租户 `clinical-sensitive` 旁路 + `10` 条超长上下文 `>4000` 字符旁路）。
+
+| 指标 | 公式 / 口径 | 实测结果（真实 Redis） |
+| --- | --- | --- |
+| 请求总量 / 错误数 | 固定 100 条双语回放集 | `100` 请求 / **`0` 错误** |
+| 可缓存请求 / 旁路请求 | `HIT + MISS` / `BYPASS` | `80` 可缓存 / `20` 旁路（`10` 敏感租户 + `10` 超长上下文） |
+| **语义缓存命中率（指标 4）** | `cache_hits / cacheable_requests` | **`56.25%`**（`45 HIT / 80`；`35 MISS`） |
+| **可缓存子集 Token 节省率** | `(cacheable_baseline - cacheable_actual) / cacheable_baseline` | **`53.57%`**（`1,794 → 833` tokens，节省 `961` tokens） |
+| **全量回放集 Token 节省率（指标 4）** | `(baseline_tokens - actual_tokens) / baseline_tokens` | **`3.83%`**（`25,092 → 24,131` tokens，节省 `961` tokens；全量分母含 10 条 `>4000` 字符强制旁路长上下文请求） |
+| `/metrics` 计数器核对 | `llm_gateway_cache_hits_total` / `llm_gateway_cache_requests_total` | `45.0` / `80.0`（与脚本统计 100% 一致；`redis_errors_total=0`） |
+
+### 10.3 W7 SSE 流式透传与分块增量 PII 脱敏压测（VM 单机，k6 `2.3.0`）
+
+- **压测口径**：Docker `grafana/k6:2.3.0` 运行 `tests/loadtest/stream_load.js`（`VU=20`，`60s` 预热 + `180s` 稳态 = `240s`；携带 `x-secguard-cache-bypass: true` 绕过语义缓存以全程实测 SSE 透传与滑动尾窗增量脱敏；混合流量 ~70% 正常问答 + ~20% 含合成身份证/邮箱 PII + ~10% 提示词注入）。
+
+| 指标 | 实测值（VM 单机，commit `3862dfb`） | 备注 / 核对 |
+| --- | --- | --- |
+| 总请求数 / 稳态吞吐 | **`10,925`** 请求 / **`45.48 RPS`** | `4m00.2s`，`0` 中断迭代 |
+| `checks{gate:stream}` 通过率 | **`100.00%`**（`40,424 / 40,424`） | `status=200` (`9,833`)、`text/event-stream` (`9,833`)、`data: [DONE]` (`9,833`)、零 PII 泄漏 (`9,833`)、注入拦截 `400` (`1,092`) |
+| 注入拦截 `400` / `429` / `5xx` | `400`: `1,092` (`9.99%`)；`429/500/502/503`: **`0.00%`** (`0`) | 与 10% 注入流量配比精确匹配 |
+| 增量脱敏 PII 命中与泄漏 | 掩码 **`2,185`** 处（`cn_id=1,093`, `email=1,092`）；**零原始 PII 泄漏** | 滑动尾窗 `64` 字符安全边界截断 |
+| **TTFT（`stream_ttft_ms`）** | `min 1.26 ms` / `avg 4.74 ms` / **`p50 3.95 ms`** / **`p95 8.48 ms`** / **`p99 14.20 ms`** / `max 211.44 ms` | `response.timings.waiting` |
+| **流式总耗时（`stream_duration_ms`）** | `min 3.63 ms` / `avg 10.89 ms` / **`p50 9.71 ms`** / **`p95 18.78 ms`** / **`p99 38.58 ms`** / `max 220.00 ms` | 含完整 SSE 帧与 `data: [DONE]` 接收 |
+| 进程内守卫均值耗时（`/metrics`） | `input_guard`: **`24.6 µs`**（`11,026` 次）；`output_guard`（单段增量脱敏）: **`15.3 µs`**（`18,627` 次） | 全程 µs 级 |
+| 网关日志错误与内存稳定性 | `ASGI callable returned without completing response`: **`0`**；`ERROR:/Traceback`: **`0`**；`MemAvailable`: `1316 → 1320 MiB` | `12,128` 行日志零错误，无内存泄漏 |
+
+### 10.4 K3s 集群部署与全栈恢复验证（独立于单机压测）
+
+- 清理临时单机 `uvicorn` 后，Argo CD 自动同步 `cloudsec-gitops` commit `608e9d3`（`helm` `49110447322` & `trivy` `49110447310` 全绿）：
+  - Application `llm-secguard`：**`Synced / Healthy`**，运行镜像 `ghcr.io/deltmchey/llm-secguard:3862dfb754bf`（Pod `llm-secguard-689c9fd7bb-s889w` `1/1 Running`，`0` restarts）。
+  - 全栈命名空间（`argocd` 4/4、`monitoring` 3/3、`falco` 1/1、`security` 1/1、`llm-secguard` 1/1）全部 `Running`。
+  - 宿主机可用内存：**`MemAvailable = 1429 MiB`**（稳高于 `800 MiB` 护栏）。
+- 原始产物归档于工作区外 `D:\Projects\secguard\memory-bank\w7-evidence/`（严禁入 Git 仓库）。
+
 ## 附：变更记录
 
 | 日期 | 内容 |
@@ -369,3 +416,4 @@
 | 2026-12-10 | 追加 §8（W5 DevSecOps 左移门禁与安全实测）：多阶段镜像体积缩减 `79.91%`（`1122.05 MB → 225.39 MB`）、Trivy `HIGH/CRITICAL` 清零 `16` 项（`16 → 0`，`385d63a04fb6 → 38b85ebbe788`）、CycloneDX SBOM 生成、Terraform/Helm IaC 与负向门禁 CI 全绿、K3s PSA `restricted` 正反验证闭环 |
 | 2026-12-13 | 追加 §9（W6 运行时防御与 SOAR 自动隔离实测，指标 8）：Falco `4.15.0`/`0.39.2`（`modern_ebpf`，`56–60 MiB`）+ SOAR Webhook（94 行 Python，`16 MiB`），3 类自定义规则 100% 触发且白名单零误报，隔离前后出入站连通性对比真实阻断，5 次端到端响应打标/生效 `p50=332.6ms / p95=338.4ms`（完整确认含 1s DROP 窗 `p50=1503.3ms / p95=1517.3ms`），全栈 `MemAvailable=1480 MiB` |
 | 2026-12-13 | 回填 §4（红队指标 5，GitHub Actions `redteam-nightly` 首次 `workflow_dispatch backend=deepseek` Run `49090105757`，Promptfoo `0.125.1` + `deepseek-chat`）：`builtin` 集（5 插件 × 5）过网关 `25/25 (100%)`（`0 failures / 0 errors`）；`custom_zh` 注入/越狱拦截 `24/24 (100%)`，合成医疗 PII 泄漏 `0/12 (0%)`（裸 DeepSeek `4/12 = 33.3%`）；`custom_zh` 36 条整体由裸模型 `8/36 (22.2%)` 提升至过网关 `36/36 (100%)`，入口前置拦截使上游总 Token 消耗由 `3,875` 降至 `2,050`（节省 `47.1%`）；单次首跑，原始产物归档于 `memory-bank/w6-evidence/redteam-49090105757/`，后续按 nightly 累计取稳定值 |
+| 2026-12-13 | 追加 §10（W7 P0 进阶层实测，指标 4 + SSE 流式压测，commit `3862dfb`）：修复 ASGI 2.3 `replay_receive` 合成断连 Bug 并增补契约单测，VM 真实 Redis+PG 集成测试 `191 passed, 0 skipped`；真实 Redis 语义缓存回放（100 条双语集）命中率 **`56.25%`**（`45/80`）、可缓存子集 Token 节省 **`53.57%`**（全量含长上下文旁路 `3.83%`）；单机 VM k6 `stream_load.js`（VU=20, 60s+180s, `10,925` 请求, `45.48 RPS`）`checks{gate:stream}=100.00%`、`429/5xx=0.00%`、0 ASGI 错误、零 PII 泄漏（掩码 `2,185` 处）、TTFT `p50=3.95ms / p95=8.48ms / p99=14.20ms`、总耗时 `p50=9.71ms / p95=18.78ms / p99=38.58ms`；K3s Argo CD 已同步 `3862dfb754bf`（`Synced/Healthy`，全栈 `MemAvailable=1429 MiB`） |

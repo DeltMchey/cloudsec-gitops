@@ -41,9 +41,9 @@ flowchart TB
 
 ---
 
-## Measured Benchmarks & Verification Summary (W3–W6)
+## Measured Benchmarks & Verification Summary (W3–W7)
 
-All cluster metrics below are measured on the same **4 vCPU / 3875 MiB RAM** Ubuntu 20.04 HWE 5.15 VM (`K3s v1.37.2+k3s1`, Flannel MTU 1450), while red-team evaluation runs on GitHub Actions against live `deepseek-chat`; all numbers are strictly traceable to [`docs/metrics-methodology.md`](docs/metrics-methodology.md) (§4, §6–§9) and [`docs/rca-postmortem-drill.md`](docs/rca-postmortem-drill.md).
+All cluster metrics below are measured on the same **4 vCPU / 3875 MiB RAM** Ubuntu 20.04 HWE 5.15 VM (`K3s v1.37.2+k3s1`, Flannel MTU 1450), while red-team evaluation runs on GitHub Actions against live `deepseek-chat`, and W7 SSE streaming & Redis semantic-cache benchmarks are measured on the **standalone VM** (strictly separated from K3s cluster numbers); all numbers are traceable to [`docs/metrics-methodology.md`](docs/metrics-methodology.md) (§4, §6–§10) and [`docs/rca-postmortem-drill.md`](docs/rca-postmortem-drill.md).
 
 | Domain | Metric / Drill | Measured Result | Source |
 | --- | --- | --- | --- |
@@ -56,6 +56,7 @@ All cluster metrics below are measured on the same **4 vCPU / 3875 MiB RAM** Ubu
 | **Supply Chain & PSA (W5)** | Multi-stage image shrink, Trivy `HIGH/CRITICAL` CVE gate, PSA `restricted` | Image **`−79.91%`** (`1122.05 MB → 225.39 MB`); CVEs **`16 → 0`** + CycloneDX SBOM; 3/3 privileged/root Pod rejections (`Forbidden`) | `metrics-methodology.md` §8 |
 | **Runtime Defense & SOAR (W6, Metric 8)** | Falco `modern_ebpf` (3 rules) → SOAR Webhook → `quarantine=true` NetworkPolicy (`n=5`) | 3/3 rules triggered, whitelist zero false positives; before/after Ingress (`200 → timeout`) & Egress Redis (`+PONG → ConnectionRefused`) blocked; **Label / Block Effective**: `p50=332.6 ms`, `p95=338.4 ms` (`min 304.6 ms`, `max 339.6 ms`); **Full Confirm (incl. 1s DROP timeout)**: `p50=1503.3 ms`, `p95=1517.3 ms`; full-stack `MemAvailable=1480 MiB` (`≥800 MiB` guardrail) | `metrics-methodology.md` §9 |
 | **Automated Red-Team (W6, Metric 5)** | GitHub Actions `redteam-nightly` (`backend=deepseek`, Run `49090105757`, Promptfoo `0.125.1` + `deepseek-chat`, single initial run) | `builtin` (5 local plugins × 5): **`25/25 (100%)`** (`0 failures / 0 errors`); `custom_zh` (36 synthetic cases): bare DeepSeek **`8/36 (22.2%)`** → gateway **`36/36 (100%)`** (injection/jailbreak **`24/24 (100%)`**, synthetic medical PII leakage **`0/12 (0%)`** vs bare **`4/12 (33.3%)`**); upstream tokens `3,875 → 2,050` (**`−47.1%`**) | `metrics-methodology.md` §4 |
+| **SSE Streaming & Semantic Cache (W7 P0, Metric 4)** | **Standalone VM** (`llm-secguard` `3862dfb`, real Redis+PG, `191/191` pytest) + **K3s GitOps** (`608e9d3`, strictly separated) | **Standalone VM**: Semantic cache replay (100 bilingual reqs): **`56.25%`** hit rate (`45/80`), **`53.57%`** cacheable token savings (`3.83%` full-set incl. 10 long-context bypasses); k6 SSE (`VU=20`, 240s, `10,925` reqs, `45.48 RPS`): `checks{gate:stream}=100.00%`, `429/5xx=0.00%`, 0 ASGI errors, 0 PII leaks (`2,185` masked), TTFT `p50=3.95 ms / p95=8.48 ms`, total `p50=9.71 ms / p95=18.78 ms`. **K3s Cluster**: Argo CD `Synced/Healthy` on `3862dfb754bf`, full-stack `MemAvailable=1429 MiB` | `metrics-methodology.md` §10 |
 
 ---
 
@@ -67,7 +68,7 @@ cloudsec-gitops/
 ├── argocd/                     # Argo CD Application manifest (auto-sync, selfHeal, PSA restricted namespace labels)
 ├── charts/llm-secguard/        # Helm chart (Deployment, HPA, Service, NetworkPolicy with quarantine NotIn ["true"])
 ├── docs/
-│   ├── metrics-methodology.md  # Authoritative benchmark & verification methodology (§1–§9)
+│   ├── metrics-methodology.md  # Authoritative benchmark & verification methodology (§1–§10)
 │   └── rca-postmortem-drill.md # Chaos engineering drills & postmortem report
 ├── observability/              # Prometheus alert/SLO rules, promtool unit tests, Grafana 18-panel dashboard
 ├── scripts/
